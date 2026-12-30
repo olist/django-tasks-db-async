@@ -54,6 +54,7 @@ python manage.py db_async_worker --queue-name=default,emails --concurrency=4
 ```
 
 - `--queue-name`: comma-separated queues, or `'*'` for all. Defaults to `default` only.
+- `--exclude-queues`: comma-separated queues to skip. Only valid with `--queue-name='*'`.
 - `--concurrency`: maximum number of tasks running at the same time, 10 by default. Each
   running task can hold a database connection, and polling uses one more, so size it to
   the database's connection limit.

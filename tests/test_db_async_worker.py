@@ -163,6 +163,32 @@ class TestWorker:
             assert claimed_task.worker_ids == ["w-00"]
         assert [str(ready_task.id) for ready_task in DBTaskResult.objects.ready()] == enqueued_ids[2:]
 
+    @pytest.mark.parametrize(
+        ("queue_names", "excluded_queue_names", "expected"),
+        [
+            (["*"], [], {"default", "emails", "reports"}),
+            (["*"], ["emails"], {"default", "reports"}),
+            (["*"], ["emails", "reports"], {"default"}),
+            (["*", "emails"], ["reports"], {"default", "emails"}),
+        ],
+    )
+    def test_claim_tasks_skips_excluded_queues(
+        self,
+        queue_names: list[str],
+        excluded_queue_names: list[str],
+        expected: set[str],
+    ) -> None:
+        """Test if _claim_tasks claims from every queue but the excluded ones, whose tasks stay ready."""
+        queues = {"default", "emails", "reports"}
+        for queue_name in queues:
+            db_task_result = DBTaskResult.objects.get(id=_noop_task.enqueue().id)
+            db_task_result.queue_name = queue_name
+            db_task_result.save()
+        worker = Worker("w-00", "default", interval=0, excluded_queue_names=excluded_queue_names)
+        claimed = async_to_sync(worker._claim_tasks)(queue_names, 10)  # noqa: SLF001
+        assert {claimed_task.queue_name for claimed_task in claimed} == expected
+        assert {ready_task.queue_name for ready_task in DBTaskResult.objects.ready()} == queues - expected
+
     # --- run ---
 
     @pytest.mark.django_db(transaction=True)
@@ -607,6 +633,7 @@ class TestCommand:
             "default",
             1,
             concurrency=1,
+            excluded_queue_names=[],
             suppress_polling_instrumentation=expected,
         )
 
@@ -640,6 +667,20 @@ class TestCommand:
         """Test if the command rejects a concurrency that would never run a task."""
         with pytest.raises(CommandError, match="--concurrency must be at least 1"):
             call_command("db_async_worker", "--batch", "--no-reload", "--concurrency=0")
+
+    def test_handle_exclude_queues_reaches_the_worker(self) -> None:
+        """Test if the command splits the comma-separated queues to exclude and gives them to the worker."""
+        with mock.patch(
+            "django_tasks_db_async.management.commands.db_async_worker.Worker",
+            autospec=True,
+        ) as mock_worker:
+            call_command("db_async_worker", "--batch", "--queue-name=*", "--exclude-queues=emails,reports")
+        assert mock_worker.call_args.kwargs["excluded_queue_names"] == ["emails", "reports"]
+
+    def test_handle_exclude_queues_without_wildcard_raises_error(self) -> None:
+        """Test if the command rejects excluding queues when it does not process all of them."""
+        with pytest.raises(CommandError, match="--exclude-queues can only be used with --queue-name"):
+            call_command("db_async_worker", "--batch", "--queue-name=default", "--exclude-queues=emails")
 
     def test_ahandle_splits_comma_separated_queue_names(self) -> None:
         """Test if ahandle splits a comma-separated queue_name into individual queue names."""

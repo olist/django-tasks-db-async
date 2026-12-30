@@ -36,6 +36,27 @@ python manage.py db_async_worker --concurrency=4 --max-tasks=100
 python manage.py db_async_worker --concurrency=4 --max-tasks=400
 ```
 
+### `*` among several queue names processes all queues
+
+`--queue-name='*,emails'` used to process only the `emails` queue, because `*` was a wildcard
+only when it was the single name. It now processes all queues.
+
+Find the commands that combine `*` with other names:
+
+```console
+grep -rnE "queue[-_]name.*(\*,|,\*)" .
+```
+
+To keep processing the same queues, remove the `*`:
+
+```console
+# Before
+python manage.py db_async_worker --queue-name='*,emails'
+
+# After
+python manage.py db_async_worker --queue-name=emails
+```
+
 ### Tasks are claimed with the worker id, without a suffix
 
 The worker used to claim each task with `<worker-id>-NN`, where `NN` was the number of
