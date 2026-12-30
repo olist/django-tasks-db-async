@@ -31,6 +31,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `db_async_worker` no longer crashes when the database is locked while it claims tasks, which
   happened on SQLite when several workers competed for them. It now tries again after `--interval`, and
   claims tasks in an exclusive transaction on SQLite, as `db_worker` does.
+- `db_async_worker` works on MySQL and MariaDB. Claiming a task used to fail, because it
+  required `FOR NO KEY UPDATE`, which only PostgreSQL supports.
 - `db_async_worker` claims tasks in a transaction of the database that stores them, instead of
   always the `default` one, so it works with a database router.
 - `--queue-name` processes all queues when `*` is one of several names, as `db_worker` does.

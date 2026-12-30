@@ -177,6 +177,28 @@ class TestWorker:
             async_to_sync(worker._claim_tasks)(["*"], 1)  # noqa: SLF001
         assert queries[0]["sql"] == "BEGIN EXCLUSIVE"
 
+    @pytest.mark.parametrize("supports_no_key", [True, False])
+    def test_claim_tasks_locks_rows_with_no_key_only_when_supported(
+        self,
+        supports_no_key: bool,  # noqa: FBT001
+    ) -> None:
+        """Test if _claim_tasks works on databases that lock rows but have no FOR NO KEY UPDATE, such as MySQL."""
+        task_result = _noop_task.enqueue()
+        worker = Worker("w-00", "default", interval=0)
+        with (
+            mock.patch.multiple(
+                connection.features,
+                has_select_for_update=True,
+                has_select_for_update_skip_locked=True,
+                has_select_for_no_key_update=supports_no_key,
+            ),
+            mock.patch.object(connection.ops, "for_update_sql", return_value="") as mock_for_update,
+        ):
+            claimed = async_to_sync(worker._claim_tasks)(["*"], 1)  # noqa: SLF001
+        assert [str(claimed_task.id) for claimed_task in claimed] == [task_result.id]
+        assert mock_for_update.call_args.kwargs["skip_locked"] is True
+        assert mock_for_update.call_args.kwargs["no_key"] is supports_no_key
+
     def test_claim_tasks_uses_the_database_for_writes(self) -> None:
         """Test if _claim_tasks does not use the database that a router chooses for reads, such as a replica."""
         task_result = _noop_task.enqueue()
