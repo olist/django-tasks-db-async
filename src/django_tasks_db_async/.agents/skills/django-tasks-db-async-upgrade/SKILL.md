@@ -129,6 +129,40 @@ python manage.py db_async_worker --interval=-1
 python manage.py db_async_worker --interval=0
 ```
 
+When the `default` alias is not a database backend, `call_command()` also fails if it receives
+the backend as a keyword, because the default is validated anyway. Pass it as an argument:
+
+```python
+# Before
+call_command("db_async_worker", batch=True, backend_name="db")
+
+# After
+call_command("db_async_worker", "--backend=db", batch=True)
+```
+
+### A second signal cancels the running tasks
+
+A repeated `SIGTERM` or `SIGINT` used to be ignored, and the worker waited for the running tasks
+to finish. The second signal now cancels them and records them as failed, and a third one kills
+the process.
+
+Find what stops the worker, such as deployment scripts, process managers and container
+settings, and check whether it can send more than one signal:
+
+```console
+grep -rnE "SIGTERM|SIGINT|kill |killall|pkill|stopsignal|grace_?period" -i .
+```
+
+Send a single signal, and give the tasks enough time to finish:
+
+```console
+# Before
+kill -TERM "$WORKER_PID"; sleep 10; kill -TERM "$WORKER_PID"
+
+# After
+kill -TERM "$WORKER_PID"; wait "$WORKER_PID"
+```
+
 ### A new task can wait up to `--interval` to start
 
 One coroutine now polls the queue for the whole process, instead of one per
