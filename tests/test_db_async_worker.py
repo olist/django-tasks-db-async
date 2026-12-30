@@ -1,4 +1,5 @@
 import asyncio
+import threading
 from collections.abc import Callable, Generator
 from typing import Any
 from unittest import mock
@@ -552,6 +553,42 @@ class TestCommand:
         db_task_result = DBTaskResult.objects.get(id=task_result.id)
         assert db_task_result.status == TaskResultStatus.SUCCESSFUL
         assert db_task_result.return_value == "ok"
+
+    @pytest.mark.parametrize(
+        ("debug", "args", "expected"),
+        [
+            (True, [], True),
+            (False, [], False),
+            (False, ["--reload"], True),
+            (True, ["--no-reload"], False),
+            (True, ["--reload", "--batch"], False),
+        ],
+    )
+    def test_handle_runs_with_reloader_when_enabled(
+        self,
+        debug: bool,  # noqa: FBT001
+        args: list[str],
+        expected: bool,  # noqa: FBT001
+    ) -> None:
+        """Test if reload defaults to DEBUG, can be overridden, is disabled by --batch, and always runs the worker."""
+
+        def run_in_thread(main_func: Callable[[], None]) -> None:
+            # Django's reloader runs the function outside the main thread, where signal handlers cannot be added.
+            thread = threading.Thread(target=main_func)
+            thread.start()
+            thread.join()
+
+        with (
+            override_settings(DEBUG=debug),
+            mock.patch(
+                "django_tasks_db_async.management.commands.db_async_worker.run_with_reloader",
+                side_effect=run_in_thread,
+            ) as mock_reloader,
+            mock.patch.object(Worker, "run") as mock_run,
+        ):
+            call_command("db_async_worker", "--concurrency=1", *args)
+        assert mock_reloader.called is expected
+        mock_run.assert_awaited_once()
 
     @pytest.mark.parametrize(("args", "expected"), [([], False), (["--suppress-polling-instrumentation"], True)])
     def test_handle_passes_suppress_polling_instrumentation_to_workers(

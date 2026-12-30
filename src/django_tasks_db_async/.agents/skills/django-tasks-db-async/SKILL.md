@@ -61,16 +61,18 @@ python manage.py db_async_worker --queue-name=default,emails --concurrency=4
   slots. A single coroutine polls for the whole process, so a new task can wait up to
   this long; lower it when tasks must start sooner.
 - `--batch`: process outstanding tasks and exit, for cron jobs.
-- `--max-tasks`: maximum number of tasks the process executes before stopping.
+- `--max-tasks`: maximum number of tasks the process executes before stopping. With
+  `--reload`, the process stays alive after that, watching for code changes.
 - `--worker-id`: recorded in the `worker_ids` of every task the process claims. Must be
   unique across the worker pool; generated when omitted.
 - `--reload` / `--no-reload`: restart on code changes. Defaults to `DEBUG`; do not use
-  it in production.
+  it in production, because a restart or shutdown does not let running tasks finish cleanly:
+  their result is not saved and they stay in the `RUNNING` state.
 - `--suppress-polling-instrumentation`: create no telemetry for the queries that poll the
   queue and claim tasks. Requires `django-tasks-db-async[instrumentation]`.
 
-SIGTERM and SIGINT stop polling and wait for running tasks to finish, so give the process
-a long enough termination grace period.
+Without `--reload`, SIGTERM and SIGINT stop polling and wait for running tasks to finish, so
+give the process a long enough termination grace period.
 
 ## Observability
 
