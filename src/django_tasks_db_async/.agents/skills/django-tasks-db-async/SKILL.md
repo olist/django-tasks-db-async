@@ -79,8 +79,10 @@ python manage.py db_async_worker --queue-name=default,emails --concurrency=4
 - `--suppress-polling-instrumentation`: create no telemetry for the queries that poll the
   queue and claim tasks. Requires `django-tasks-db-async[instrumentation]`.
 
-Without `--reload`, SIGTERM and SIGINT stop polling and wait for running tasks to finish, so
-give the process a long enough termination grace period.
+Without `--reload`, SIGTERM, SIGINT and SIGQUIT stop polling and wait for running tasks to
+finish, so give the process a long enough termination grace period. A second signal cancels the
+running tasks, which are recorded as failed; regular functions cannot be cancelled, so the
+worker still waits for them, but records them as failed. A third one kills the process.
 
 ## Observability
 

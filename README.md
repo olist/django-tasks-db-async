@@ -134,6 +134,18 @@ Run in batch mode — process outstanding tasks and exit (useful for cron jobs):
 python manage.py db_async_worker --batch
 ```
 
+### Stopping the worker
+
+Send `SIGTERM`, `SIGINT` (Ctrl+C) or `SIGQUIT` to stop the worker:
+
+1. The first signal stops polling and waits for the running tasks to finish.
+2. The second one cancels the running tasks, which are recorded as failed, and the command exits
+   with an error. Regular functions cannot be cancelled, so the worker still waits for the ones
+   that are running, but records them as failed.
+3. The third one kills the process. The tasks still running stay in the `RUNNING` state.
+
+With `--reload`, the worker stops at the first signal, without waiting.
+
 ### Signals
 
 The worker dispatches the standard `task_started` and `task_finished` Django signals around each task execution, compatible with both `django.tasks` (Django 6.0+) and the standalone `django-tasks` package.

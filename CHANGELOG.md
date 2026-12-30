@@ -20,6 +20,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `db_async_worker` waits up to 1 second, at random, before the first poll, as `db_worker`
   does, so that workers started together do not poll at the same time. Use
   `--no-startup-delay` to start right away.
+- A second `SIGTERM` or `SIGINT` cancels the running tasks, which are recorded as failed, and
+  `db_async_worker` exits with an error. It used to be ignored. A third one kills the process.
+- `SIGQUIT` stops `db_async_worker` as `SIGTERM` does, instead of killing it.
+- An idle `db_async_worker` stops as soon as it receives a signal, instead of after `--interval`.
 - `db_async_worker` rejects invalid options on startup, as `db_worker` does: a `--backend`
   that is not configured or is not a database backend, a negative or non-finite `--interval`,
   a `--max-tasks` lower than 1, and a `--worker-id` that is empty or longer than 64 characters.

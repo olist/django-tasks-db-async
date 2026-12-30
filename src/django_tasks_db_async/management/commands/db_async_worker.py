@@ -9,8 +9,8 @@ import signal
 import sys
 import threading
 from argparse import ArgumentParser
-from collections.abc import AsyncGenerator, Sequence
-from contextlib import asynccontextmanager, nullcontext
+from collections.abc import AsyncGenerator, Coroutine, Generator, Sequence
+from contextlib import asynccontextmanager, contextmanager, nullcontext
 from typing import TYPE_CHECKING, Any, cast
 
 from asgiref.sync import ThreadSensitiveContext, sync_to_async
@@ -84,6 +84,15 @@ async def database_thread() -> AsyncGenerator[None, None]:
             await sync_to_async(connections.close_all)()
 
 
+async def wait_first(*coroutines: Coroutine[Any, Any, Any]) -> None:
+    """Wait until one of the coroutines finishes, and cancel the others."""
+    async with TaskGroup() as tg:
+        waited = [tg.create_task(coroutine) for coroutine in coroutines]
+        _, pending = await asyncio.wait(waited, return_when=asyncio.FIRST_COMPLETED)
+        for task in pending:
+            task.cancel()
+
+
 class Worker:
     """Async worker that claims ready tasks in batches and hands them to a pool of consumers."""
 
@@ -116,6 +125,29 @@ class Worker:
         # Tasks that a consumer finished, whatever their result.
         self._finished = 0
         self._closing = False
+        self._running: set[asyncio.Task[Any]] = set()
+        self._cancelled = False
+
+    def cancel_running_tasks(self) -> None:
+        """Cancel the tasks that are running, and the ones already claimed, which are then recorded as failed."""
+        self._cancelled = True
+        for running in self._running:
+            running.cancel()
+
+    @contextmanager
+    def _cancellable(self) -> Generator[None, None, None]:
+        """Let cancel_running_tasks() cancel the block, and only it, so that results are always recorded."""
+        if self._cancelled:
+            raise asyncio.CancelledError
+        running = asyncio.current_task()
+        if running is None:
+            msg = "There is no asyncio task to cancel"
+            raise RuntimeError(msg)
+        self._running.add(running)
+        try:
+            yield
+        finally:
+            self._running.discard(running)
 
     @sync_to_async
     def _claim_tasks(self, queue_names: Sequence[str], limit: int) -> list[DBTaskResult[Any, Any]]:
@@ -200,7 +232,7 @@ class Worker:
         """Claim as many tasks as there are idle consumers, polling only while one is idle."""
         if self.startup_delay and self.interval:
             # Workers that start together should not poll the database at the same time.
-            await asyncio.sleep(random.random())  # noqa: S311
+            await wait_first(asyncio.sleep(random.random()), stop_sign.wait())  # noqa: S311
 
         claimed = 0
         while True:
@@ -228,13 +260,13 @@ class Worker:
                 if not is_locked_database_exception(e):
                     raise
                 # Another process holds the lock, and should release it eventually. No task was claimed.
-                await asyncio.sleep(self.interval)
+                await wait_first(asyncio.sleep(self.interval), stop_sign.wait())
                 continue
             claimed += count
 
             if count < limit:
                 if not batch:
-                    await asyncio.sleep(self.interval)
+                    await wait_first(asyncio.sleep(self.interval), stop_sign.wait())
                 elif self._busy:
                     # The running tasks may enqueue more: poll again when one of them finishes.
                     idle.clear()
@@ -263,14 +295,7 @@ class Worker:
     @staticmethod
     async def _drain(queue: asyncio.Queue[DBTaskResult[Any, Any]], consumers: Sequence[asyncio.Task[None]]) -> None:
         """Wait for the claimed tasks to finish, unless there is no consumer left to run them."""
-        async with TaskGroup() as tg:
-            waited: list[asyncio.Task[Any]] = [
-                tg.create_task(queue.join()),
-                tg.create_task(asyncio.wait(consumers)),
-            ]
-            _, pending = await asyncio.wait(waited, return_when=asyncio.FIRST_COMPLETED)
-            for task in pending:
-                task.cancel()
+        await wait_first(queue.join(), asyncio.wait(consumers))
 
     @database_thread()
     async def _consume(self, queue: asyncio.Queue[DBTaskResult[Any, Any]], idle: asyncio.Event) -> None:
@@ -316,14 +341,15 @@ class Worker:
                     task_func_name,
                 )
                 await task_started.asend(backend_type, task_result=task_result)
-                if task.takes_context:
-                    return_value = await task.acall(
-                        TaskContext(task_result=task_result),
-                        *task_result.args,
-                        **task_result.kwargs,
-                    )
-                else:
-                    return_value = await task.acall(*task_result.args, **task_result.kwargs)
+                with self._cancellable():
+                    if task.takes_context:
+                        return_value = await task.acall(
+                            TaskContext(task_result=task_result),
+                            *task_result.args,
+                            **task_result.kwargs,
+                        )
+                    else:
+                        return_value = await task.acall(*task_result.args, **task_result.kwargs)
 
                 # Setting the return and success value inside the error handling,
                 # So errors setting it (eg JSON encode) can still be recorded
@@ -465,7 +491,10 @@ class Command(DBWorkerCommand):
         startup_delay: bool = False,
         suppress_polling_instrumentation: bool = False,
     ) -> None:
-        """Run a Worker with concurrency consumers and wire SIGTERM/SIGINT for graceful shutdown."""
+        """Run a Worker with concurrency consumers, stopping it on SIGTERM, SIGINT and SIGQUIT.
+
+        The first signal waits for the running tasks to finish, and the second one cancels them.
+        """
         queue_names = queue_name.split(",")
         excluded_queue_names = exclude_queues.split(",") if exclude_queues else []
         stop_sign = asyncio.Event()
@@ -483,21 +512,7 @@ class Command(DBWorkerCommand):
             max_tasks,
         )
 
-        def request_shutdown(signum: int) -> None:
-            logger.info(
-                "Shutdown requested, waiting for running tasks to finish worker_id=%r backend_name=%r signal=%r",
-                worker_id,
-                backend_name,
-                signal.Signals(signum).name,
-            )
-            stop_sign.set()
-
-        if threading.current_thread() is threading.main_thread():
-            loop = asyncio.get_running_loop()
-            for signum in [signal.SIGTERM, signal.SIGINT]:
-                loop.add_signal_handler(signum, request_shutdown, signum)
-
-        await Worker(
+        worker = Worker(
             worker_id,
             backend_name,
             interval,
@@ -505,4 +520,45 @@ class Command(DBWorkerCommand):
             excluded_queue_names=excluded_queue_names,
             startup_delay=startup_delay,
             suppress_polling_instrumentation=suppress_polling_instrumentation,
-        ).run(queue_names, batch=batch, stop_sign=stop_sign, max_tasks=max_tasks)
+        )
+        # SIGQUIT does not exist on Windows.
+        signals = [getattr(signal, name) for name in ("SIGTERM", "SIGINT", "SIGQUIT") if hasattr(signal, name)]
+        forced = False
+
+        def request_shutdown(signum: int) -> None:
+            if stop_sign.is_set():
+                force_shutdown(signum)
+                return
+            logger.info(
+                "Shutdown requested, waiting for running tasks to finish, repeat the signal to cancel them"
+                " worker_id=%r backend_name=%r signal=%r",
+                worker_id,
+                backend_name,
+                signal.Signals(signum).name,
+            )
+            stop_sign.set()
+
+        def force_shutdown(signum: int) -> None:
+            nonlocal forced
+            forced = True
+            logger.warning(
+                "Shutdown forced, cancelling running tasks worker_id=%r backend_name=%r signal=%r",
+                worker_id,
+                backend_name,
+                signal.Signals(signum).name,
+            )
+            # Sync code cannot be cancelled, so let the next signal kill the process.
+            for handled in signals:
+                loop.remove_signal_handler(handled)
+                signal.signal(handled, signal.SIG_DFL)
+            worker.cancel_running_tasks()
+
+        loop = asyncio.get_running_loop()
+        if threading.current_thread() is threading.main_thread():
+            for signum in signals:
+                loop.add_signal_handler(signum, request_shutdown, signum)
+
+        await worker.run(queue_names, batch=batch, stop_sign=stop_sign, max_tasks=max_tasks)
+        if forced:
+            msg = "The worker was forced to stop"
+            raise CommandError(msg)
