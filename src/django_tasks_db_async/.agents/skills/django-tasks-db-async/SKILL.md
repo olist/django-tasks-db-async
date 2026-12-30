@@ -64,6 +64,9 @@ python manage.py db_async_worker --queue-name=default,emails --concurrency=4
 - `--batch`: process outstanding tasks and exit, for cron jobs.
 - `--max-tasks`: maximum number of tasks the process executes before stopping. With
   `--reload`, the process stays alive after that, watching for code changes.
+- `--no-startup-delay`: skip the random delay of up to 1 second before the first poll, which
+  keeps workers that start together from polling at the same time. Also skipped when
+  `--interval` is 0.
 - `--worker-id`: recorded in the `worker_ids` of every task the process claims. Must be
   unique across the worker pool; generated when omitted.
 - `--reload` / `--no-reload`: restart on code changes. Defaults to `DEBUG`; do not use

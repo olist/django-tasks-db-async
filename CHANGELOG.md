@@ -17,6 +17,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `messaging.client.id` span attribute no longer end in a `-NN` suffix.
 - `--max-tasks` is now the total number of tasks the process executes. It used to stop the
   process when any of its `--concurrency` coroutines reached the limit, so more tasks ran.
+- `db_async_worker` waits up to 1 second, at random, before the first poll, as `db_worker`
+  does, so that workers started together do not poll at the same time. Use
+  `--no-startup-delay` to start right away.
 - `db_async_worker` rejects a `--concurrency` lower than 1, instead of running no task.
   `Worker` raises `ValueError` for it.
 
@@ -36,6 +39,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Python 3.15 support (with Django 6.1).
 - `--exclude-queues` option to `db_async_worker`, mirroring the same option in `db_worker`:
   the queues to skip when `--queue-name` is `*`.
+- `--no-startup-delay` flag to `db_async_worker`, mirroring the same option in `db_worker`.
 - `--suppress-polling-instrumentation` flag to `db_async_worker`, which suppresses the
   OpenTelemetry instrumentation of the queries that poll the queue and claim tasks. Requires
   the new `instrumentation` extra (`opentelemetry-instrumentation` 0.55b0 or newer).

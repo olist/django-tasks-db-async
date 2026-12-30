@@ -236,6 +236,45 @@ class TestWorker:
         # Before and after the only poll.
         assert mock_close_old_connections.call_count == 2  # noqa: PLR2004
 
+    @pytest.mark.parametrize(
+        ("startup_delay", "interval", "expected"),
+        [(True, 1, [mock.call(0.25)]), (False, 1, []), (True, 0, [])],
+    )
+    def test_run_waits_before_the_first_poll_when_startup_delay_is_enabled(
+        self,
+        startup_delay: bool,  # noqa: FBT001
+        interval: float,
+        expected: list[Any],
+    ) -> None:
+        """Test if run waits a random time before polling, unless the delay is disabled or there is no interval."""
+        worker = Worker("w-00", "default", interval=interval, startup_delay=startup_delay)
+        calls = mock.Mock()
+        calls.claim.return_value = []
+        with (
+            mock.patch("random.random", return_value=0.25),
+            mock.patch("asyncio.sleep", side_effect=calls.sleep),
+            mock.patch.object(worker, "_claim_tasks", new=mock.AsyncMock(side_effect=calls.claim)),
+        ):
+            async_to_sync(worker.run)(["*"], batch=True, stop_sign=asyncio.Event())
+        assert calls.sleep.call_args_list == expected
+        assert calls.mock_calls[-1] == mock.call.claim(["*"], 1)
+        assert calls.claim.call_count == 1
+
+    def test_run_claims_no_tasks_when_stopped_during_the_startup_delay(self) -> None:
+        """Test if run exits without polling when stop_sign is set while it waits to start."""
+        worker = Worker("w-00", "default", interval=1, startup_delay=True)
+        stop_sign = asyncio.Event()
+
+        async def stop_worker(_delay: float) -> None:
+            stop_sign.set()
+
+        with (
+            mock.patch("asyncio.sleep", side_effect=stop_worker),
+            mock.patch.object(worker, "_claim_tasks", new=mock.AsyncMock(return_value=[])) as mock_claim,
+        ):
+            async_to_sync(worker.run)(["*"], batch=True, stop_sign=stop_sign)
+        mock_claim.assert_not_awaited()
+
     def test_run_wildcard_queue_processes_tasks_from_any_queue(self) -> None:
         """Test if run with queue_names=['*'] processes tasks regardless of their queue."""
         _noop_task.using(queue_name="other").enqueue()
@@ -575,7 +614,7 @@ class TestCommand:
     def test_handle_batch_processes_task_and_exits(self) -> None:
         """Test if the command runs end to end on every supported Python version."""
         task_result = _noop_task.enqueue()
-        call_command("db_async_worker", batch=True, reload=False, concurrency=1)
+        call_command("db_async_worker", batch=True, reload=False, startup_delay=False, concurrency=1)
         db_task_result = DBTaskResult.objects.get(id=task_result.id)
         assert db_task_result.status == TaskResultStatus.SUCCESSFUL
         assert db_task_result.return_value == "ok"
@@ -634,6 +673,7 @@ class TestCommand:
             1,
             concurrency=1,
             excluded_queue_names=[],
+            startup_delay=True,
             suppress_polling_instrumentation=expected,
         )
 
@@ -657,7 +697,7 @@ class TestCommand:
         connection_created.connect(count_connection)
         try:
             with mock.patch.dict(connections.settings["default"], {"CONN_MAX_AGE": None}):
-                call_command("db_async_worker", batch=True, reload=False, concurrency=1)
+                call_command("db_async_worker", batch=True, reload=False, startup_delay=False, concurrency=1)
         finally:
             connection_created.disconnect(count_connection)
         assert DBTaskResult.objects.filter(id__in=task_ids, status=TaskResultStatus.SUCCESSFUL).count() == len(task_ids)
@@ -667,6 +707,20 @@ class TestCommand:
         """Test if the command rejects a concurrency that would never run a task."""
         with pytest.raises(CommandError, match="--concurrency must be at least 1"):
             call_command("db_async_worker", "--batch", "--no-reload", "--concurrency=0")
+
+    @pytest.mark.parametrize(("args", "expected"), [([], True), (["--no-startup-delay"], False)])
+    def test_handle_passes_startup_delay_to_the_worker(
+        self,
+        args: list[str],
+        expected: bool,  # noqa: FBT001
+    ) -> None:
+        """Test if the startup delay is enabled by default and the option disables it."""
+        with mock.patch(
+            "django_tasks_db_async.management.commands.db_async_worker.Worker",
+            autospec=True,
+        ) as mock_worker:
+            call_command("db_async_worker", "--batch", "--no-reload", *args)
+        assert mock_worker.call_args.kwargs["startup_delay"] is expected
 
     def test_handle_exclude_queues_reaches_the_worker(self) -> None:
         """Test if the command splits the comma-separated queues to exclude and gives them to the worker."""
