@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `requeue_stuck_tasks` command, which makes the tasks that have been in the `RUNNING` state for
+  too long, such as the ones of a worker that was killed, ready to run again.
+
 ### Changed
 
 - `db_async_worker` polls the queue from a single coroutine, instead of one per
