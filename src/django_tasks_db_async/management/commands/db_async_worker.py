@@ -16,7 +16,7 @@ from typing import TYPE_CHECKING, Any, cast
 from asgiref.sync import ThreadSensitiveContext, sync_to_async
 from django.core.exceptions import SuspiciousOperation
 from django.core.management.base import CommandError
-from django.db import OperationalError, close_old_connections, connections, transaction
+from django.db import OperationalError, close_old_connections, connections, router, transaction
 from django.utils.autoreload import DJANGO_AUTORELOAD_ENV, run_with_reloader
 from django_tasks_db.compat import (
     TaskContext,
@@ -119,19 +119,20 @@ class Worker:
 
     @sync_to_async
     def _claim_tasks(self, queue_names: Sequence[str], limit: int) -> list[DBTaskResult[Any, Any]]:
-        tasks = DBTaskResult.objects.ready().filter(backend_name=self.backend_name)
+        connection = transaction.get_connection(router.db_for_write(DBTaskResult))
+        tasks = DBTaskResult.objects.using(connection.alias).ready().filter(backend_name=self.backend_name)
         if "*" not in queue_names:
             tasks = tasks.filter(queue_name__in=queue_names)
         if self.excluded_queue_names:
             tasks = tasks.exclude(queue_name__in=self.excluded_queue_names)
-        # Before reading tasks.db, which is only the database for writes after select_for_update().
-        tasks = tasks.select_for_update(skip_locked=True, no_key=True)
+        # Only PostgreSQL supports no_key, and the other databases that lock rows reject it.
+        tasks = tasks.select_for_update(skip_locked=True, no_key=connection.features.has_select_for_no_key_update)
 
         # Command.handle() rejects the option when suppress_instrumentation is missing.
         with self._polling_context():  # pyrefly: ignore[not-callable]
             # Opening the connection inside exclusive_transaction() would reset its transaction mode.
-            transaction.get_connection(tasks.db).ensure_connection()
-            with exclusive_transaction(tasks.db):
+            connection.ensure_connection()
+            with exclusive_transaction(connection.alias):
                 claimed = list(tasks[:limit])
                 for task in claimed:
                     task.claim(self.worker_id)
