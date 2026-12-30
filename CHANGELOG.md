@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- `db_async_worker` no longer crashes on startup on Python 3.10 and 3.11, where
+  `asyncio.Runner` and/or `asyncio.eager_task_factory` are unavailable.
+
+### Added
+
+- Python 3.15 support (with Django 6.1).
+- A `django-tasks-db-async` Agent Skill, following the
+  [Library Skills](https://library-skills.io/) project, bundled with the package.
+
+## [0.0.2] - 2026-09-21
+
 ### Changed
 
 - Refreshed project metadata and test coverage for Django 5.2 through 6.1 and Python
@@ -26,6 +39,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   autoreloader. Defaults to `DEBUG`. Incompatible with `--batch` (reload is silently disabled
   when both are specified).
 
+### Removed
+
+- Support for Django 4.2, 5.0 and 5.1. Django 5.2 or newer is now required.
+
 ## [0.0.1] - 2026-04-30
 
 ### Added
@@ -38,7 +55,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the messaging semantic conventions (`messaging.system`, `messaging.destination.name`,
   `messaging.message.id`, `messaging.operation.name`, etc.).
 - `task_started` and `task_finished` signals dispatched around every task execution.
-- Support for Django 5.2, 6.0 and 6.1.
+- Support for Django 4.2, 5.0, 5.1, 5.2, and 6.0.
 - Support for Python 3.10, 3.11, 3.12, 3.13, and 3.14.
 
 ### Fixed
@@ -51,5 +68,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Extracted the Django task compatibility layer into a dedicated `_compat` module.
 - Improved linting and project metadata declarations.
 
-[Unreleased]: https://github.com/olist/django-tasks-db-async/compare/0.0.1...HEAD
-[0.0.1]: https://github.com/olist/django-tasks-db-async/releases/tag/0.0.1
+[Unreleased]: https://github.com/olist/django-tasks-db-async/compare/v0.0.2...HEAD
+[0.0.2]: https://github.com/olist/django-tasks-db-async/compare/v0.0.1...v0.0.2
+[0.0.1]: https://github.com/olist/django-tasks-db-async/releases/tag/v0.0.1

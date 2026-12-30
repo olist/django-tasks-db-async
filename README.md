@@ -5,20 +5,38 @@
 
 Async worker for [django-tasks-db](https://github.com/RealOrangeOne/django-tasks-db) with OpenTelemetry instrumentation.
 
------
+Following the [Library Skills](https://library-skills.io/) project, the
+installed package includes a `django-tasks-db-async` Agent Skill under
+`django_tasks_db_async/.agents/skills/django-tasks-db-async/SKILL.md` to help
+coding agents integrate and use the library in Django projects.
+
+---
 
 ## Table of Contents
 
+- [Requirements](#requirements)
 - [Installation](#installation)
 - [Configuration](#configuration)
 - [Running the worker](#running-the-worker)
 - [OpenTelemetry](#opentelemetry)
 - [License](#license)
 
+## Requirements
+
+- Python 3.10+
+- Django 5.2+
+- Linux or macOS (the worker relies on POSIX signal handling)
+
 ## Installation
 
 ```console
 pip install django-tasks-db-async
+```
+
+On Django 5.2, which does not include `django.tasks`, install the `compat` extra:
+
+```console
+pip install "django-tasks-db-async[compat]"
 ```
 
 ## Configuration
@@ -65,6 +83,7 @@ python manage.py db_async_worker
 | `--max-tasks` | unlimited | Maximum number of tasks each worker will execute before stopping. |
 | `--backend` | `default` | Backend alias to operate on (as configured in `TASKS`). |
 | `--worker-id` | auto | Worker identifier, must be unique across the pool. |
+| `--reload` / `--no-reload` | `DEBUG` | Restart the worker on code changes. Disabled when combined with `--batch`. Not recommended for production. |
 
 > [!NOTE]
 > Each worker coroutine holds one database connection for the duration of its polling loop.

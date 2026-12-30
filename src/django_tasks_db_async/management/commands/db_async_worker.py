@@ -7,6 +7,7 @@ import logging
 import os
 import random
 import signal
+import sys
 import threading
 from argparse import ArgumentParser, BooleanOptionalAction
 from collections.abc import Iterator, Sequence
@@ -38,13 +39,23 @@ from opentelemetry.semconv._incubating.attributes.messaging_attributes import (
     MessagingOperationTypeValues,
 )
 
-from django_tasks_db_async._compat import TaskGroup
+from django_tasks_db_async._compat import Runner, TaskGroup, override
 
 if TYPE_CHECKING:
-    from django_tasks_db.compat import BaseTaskResult
+    from datetime import timedelta
+
+    from django_tasks_db.compat import BaseTaskBackend, BaseTaskResult
 
 logger = logging.getLogger(__name__)
 tracer = trace.get_tracer(__name__)
+
+
+def _get_duration(db_task_result: DBTaskResult[Any, Any]) -> float | None:
+    """Return the execution time in seconds, or ``None`` if the task has not started and finished."""
+    if db_task_result.started_at is None or db_task_result.finished_at is None:
+        return None
+    duration: timedelta = db_task_result.finished_at - db_task_result.started_at
+    return duration.total_seconds()
 
 
 class Worker:
@@ -90,7 +101,7 @@ class Worker:
         await asyncio.sleep(random.random())  # noqa: S311
 
         while not stop_sign.is_set():
-            async with ThreadSensitiveContext(), TaskGroup() as tg:  # type: ignore[no-untyped-call]
+            async with ThreadSensitiveContext(), TaskGroup() as tg:
                 try:
                     task = await self._claim_task(queue_names)
                     if task:
@@ -121,6 +132,7 @@ class Worker:
             },
         ) as span:
             task_func_name: str | None = None
+            backend_type: type[BaseTaskBackend] | None = None
             try:
                 task = db_task_result.task
                 task_result = cast("BaseTaskResult[Any, Any]", db_task_result.task_result)
@@ -149,7 +161,7 @@ class Worker:
                 # So errors setting it (eg JSON encode) can still be recorded
                 await sync_to_async(db_task_result.set_successful)(return_value)
                 await task_finished.asend(backend_type, task_result=db_task_result.task_result)
-                duration = (db_task_result.finished_at - db_task_result.started_at).total_seconds()
+                duration = _get_duration(db_task_result)
                 logger.info(
                     "Task complete worker_id=%r task_id=%r queue=%r task=%r duration=%r",
                     self.worker_id,
@@ -162,7 +174,7 @@ class Worker:
                 span.record_exception(e)
                 span.set_status(trace.StatusCode.ERROR)
                 await sync_to_async(db_task_result.set_failed)(e)
-                duration = (db_task_result.finished_at - db_task_result.started_at).total_seconds()
+                duration = _get_duration(db_task_result)
                 logger.exception(
                     "Task failed worker_id=%r task_id=%r queue=%r task=%r duration=%r",
                     self.worker_id,
@@ -177,7 +189,8 @@ class Worker:
                 except (ImportError, SuspiciousOperation):
                     pass
                 else:
-                    await task_finished.asend(backend_type, task_result=task_result)
+                    if backend_type is not None:
+                        await task_finished.asend(backend_type, task_result=task_result)
             finally:
                 self._tasks_run += 1
 
@@ -185,8 +198,9 @@ class Worker:
 class Command(BaseCommand):
     """Management command that parses arguments and runs the async worker pool."""
 
-    help = ""
+    help = "Run an async worker that processes tasks from the database."
 
+    @override
     def add_arguments(self, parser: ArgumentParser) -> None:
         """Register CLI arguments for queue, interval, concurrency, and worker identity."""
         parser.add_argument(
@@ -243,7 +257,9 @@ class Command(BaseCommand):
             help="Reload the worker on code changes. Not recommended for production as tasks may not be stopped cleanly (default: DEBUG)",  # noqa: E501
         )
 
-    def handle(  # noqa: PLR0913
+    # Deliberately narrows BaseCommand.handle(*args, **options) to the parsed options.
+    @override
+    def handle(  # pyrefly: ignore[bad-override]
         self,
         *,
         queue_name: str,
@@ -254,9 +270,9 @@ class Command(BaseCommand):
         worker_id: str,
         concurrency: int,
         reload: bool,
-        **_options: Any,  # noqa: ANN401
+        **_options: Any,
     ) -> None:
-        """Freeze GC, create an event loop with eager task factory, and delegate to ahandle."""
+        """Freeze GC, create an event loop (with eager tasks on Python 3.12+), and delegate to ahandle."""
         if reload and batch:
             logger.warning("Warning: --reload and --batch cannot be specified together. Disabling autoreload.")
             reload = False
@@ -265,8 +281,9 @@ class Command(BaseCommand):
             gc.collect()
             gc.freeze()
 
-            with asyncio.Runner() as runner:
-                runner.get_loop().set_task_factory(asyncio.eager_task_factory)
+            with Runner() as runner:
+                if sys.version_info >= (3, 12):
+                    runner.get_loop().set_task_factory(asyncio.eager_task_factory)
                 runner.run(
                     self.ahandle(
                         queue_name=queue_name,

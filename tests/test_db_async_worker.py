@@ -6,6 +6,7 @@ from unittest import mock
 
 import pytest
 from asgiref.sync import async_to_sync
+from django.core.management import call_command
 from django.dispatch import Signal
 from django.test import override_settings
 from django_tasks_db.compat import TaskResultStatus, task_finished, task_started
@@ -300,6 +301,15 @@ class TestWorker:
 
 
 class TestCommand:
+    @pytest.mark.django_db(transaction=True)
+    def test_handle_batch_processes_task_and_exits(self) -> None:
+        """Test if the command runs end to end on every supported Python version."""
+        task_result = _noop_task.enqueue()
+        call_command("db_async_worker", batch=True, reload=False, concurrency=1)
+        db_task_result = DBTaskResult.objects.get(id=task_result.id)
+        assert db_task_result.status == TaskResultStatus.SUCCESSFUL
+        assert db_task_result.return_value == "ok"
+
     def test_ahandle_splits_comma_separated_queue_names(self) -> None:
         """Test if ahandle splits a comma-separated queue_name into individual queue names."""
         with mock.patch.object(Worker, "run") as mock_run:

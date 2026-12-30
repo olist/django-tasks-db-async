@@ -4,10 +4,11 @@ description = "Async worker for django-tasks-db with OpenTelemetry instrumentati
 readme = "README.md"
 requires-python = ">=3.10"
 license = "MIT"
+license-files = ["LICENSE.txt"]
 authors = [
   { name = "Christian Hartung", email = "christian.hartung@olist.com" },
 ]
-keywords = []
+keywords = ["async", "django", "opentelemetry", "tasks", "worker"]
 classifiers = [
   "Development Status :: 4 - Beta",
   "Framework :: Django",
@@ -23,6 +24,7 @@ classifiers = [
   "Programming Language :: Python :: 3.12",
   "Programming Language :: Python :: 3.13",
   "Programming Language :: Python :: 3.14",
+  "Programming Language :: Python :: 3.15",
   "Programming Language :: Python :: Implementation :: CPython",
   "Programming Language :: Python :: Implementation :: PyPy",
   "Typing :: Typed",
@@ -33,7 +35,8 @@ dependencies = [
   "django (>= 5.2)",
   "opentelemetry-api",
   "opentelemetry-semantic-conventions",
-  "taskgroup; python_version < '3.11'",
+  "taskgroup (>= 0.2.1); python_version < '3.11'",
+  "typing-extensions (>= 4.4); python_version < '3.12'",
 ]
 dynamic = ["version"]
 
@@ -50,14 +53,22 @@ compat = [
 
 [dependency-groups]
 dev = [
+  "coverage[toml] (>=6.5)",
   "deptry",
-  "django-stubs (>=5.2)",
-  "mypy",
+  # Django 6.0+ requires Python 3.12, so older versions need the django-tasks backport.
+  "django-tasks-db[compat] (>=0.13); python_version < '3.12'",
   "opentelemetry-sdk",
   "pre-commit",
   "pytest",
-  "pytest-cov",
   "pytest-django",
+  "ruff",
+  { include-group = "types" },
+]
+types = [
+  "django-stubs-ext (>=5.2)",
+  "django-stubs (>=5.2)",
+  "mypy",
+  "pyrefly (>=1.5.2)",
 ]
 
 [build-system]
@@ -85,63 +96,90 @@ experimental_namespace_package = true
 known_first_party = ["django_tasks_db_async"]
 
 [tool.django-stubs]
-django_settings_module = "tests.settings"
+django_settings_module = "testproj.settings"
+
+[tool.hatch]
+requires-hatch = ">=1.18.0"
 
 [tool.hatch.build.targets.wheel]
 sources = ["src"]
 
 [tool.hatch.build.targets.sdist]
-exclude = ["/.github"]
+exclude = ["/.agents", "/.claude", "/.github"]
+
+[tool.hatch.version]
+source = "vcs"
 
 [tool.hatch.envs.default]
 dependency-groups = ["dev"]
 
-[tool.hatch.envs.hatch-test]
-extra-dependencies = [
-  "opentelemetry-sdk",
-  "pytest-django",
+[tool.hatch.envs.hatch-check-code]
+skip-install = false
+config-path = "none"
+dependencies = ["ruff"]
+
+[tool.hatch.envs.hatch-check-fmt]
+skip-install = false
+config-path = "none"
+dependencies = ["ruff"]
+
+# Types differ between Django 5.2 and 6.0+, so check against a single, current version.
+[tool.hatch.envs.hatch-check-types]
+python = "3.14"
+dependencies = []
+dependency-groups = ["types"]
+
+[tool.hatch.envs.hatch-check-types.scripts]
+check = [
+  "pyrefly check{env:HATCH_CHECK_TYPES_ARGS:} {args}",
+  "mypy {args}",
 ]
+
+[tool.hatch.envs.hatch-test]
+dependency-groups = ["dev"]
 
 [[tool.hatch.envs.hatch-test.matrix]]
 django = ["5.2"]
 python = ["3.10", "3.11", "3.12", "3.13", "3.14"]
 
 [[tool.hatch.envs.hatch-test.matrix]]
-django = ["6.0", "6.1"]
+django = ["6.0"]
 python = ["3.12", "3.13", "3.14"]
+
+[[tool.hatch.envs.hatch-test.matrix]]
+django = ["6.1"]
+python = ["3.12", "3.13", "3.14", "3.15"]
 
 [tool.hatch.envs.hatch-test.overrides]
 matrix.django.dependencies = [
-  { value = "django==5.2.*", if = ["5.2"] },
-  { value = "django==6.0.*", if = ["6.0"] },
-  { value = "django==6.1.*", if = ["6.1"] },
+  { value = "django>=5.2,<6.0", if = ["5.2"] },
+  { value = "django>=6.0,<6.1", if = ["6.0"] },
+  { value = "django>=6.1,<6.2", if = ["6.1"] },
 ]
 matrix.django.features = [
   { value = "compat", if = ["5.2"] },
 ]
 
-[tool.hatch.envs.hatch-static-analysis]
-skip-install = false
-config-path = "none"
-dependencies = ["ruff"]
-
-[tool.hatch.envs.types]
-extra-dependencies = [
-  "mypy>=1.0.0",
-]
-
-[tool.hatch.envs.types.scripts]
-check = "mypy --install-types --non-interactive {args:src/django_tasks_db_async tests}"
-
-[tool.hatch.version]
-source = "vcs"
-
 [tool.mypy]
+strict = true
+files = ["src"]
 plugins = ["mypy_django_plugin.main"]
+enable_error_code = ["deprecated"]
+
+# Only installed on Django 5.2.
+[[tool.mypy.overrides]]
+module = ["django_tasks.*"]
+ignore_missing_imports = true
+
+[tool.pyrefly]
+project-includes = ["src"]
+preset = "strict"
+min-severity = "info"
+ignore-missing-imports = ["django_tasks.*"]
 
 [tool.pytest]
 pythonpath = [".", "src"]
-DJANGO_SETTINGS_MODULE = "tests.settings"
+DJANGO_SETTINGS_MODULE = "testproj.settings"
 
 [tool.ruff]
 line-length = 120
@@ -205,15 +243,18 @@ select = [
   "RUF",
   "TRY",
 ]
-ignore = ["COM812"]
+ignore = ["COM812", "SIM105"]
+typing-modules = ["django_tasks_db_async._compat"]
 
 [tool.ruff.lint.extend-per-file-ignores]
 "tests/*" = ["S101", "D"]
-"*/apps.py" = ["D"]
-"**/__init__.py" = ["D"]
+"testproj/*" = ["D"]
 
 [tool.ruff.lint.flake8-tidy-imports]
 ban-relative-imports = "parents"
+
+[tool.ruff.lint.flake8-type-checking]
+strict = true
 
 [tool.ruff.lint.pydocstyle]
 convention = "pep257"
