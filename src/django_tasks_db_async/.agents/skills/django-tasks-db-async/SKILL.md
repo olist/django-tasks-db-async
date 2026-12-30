@@ -90,7 +90,7 @@ The tasks of a worker that is killed stay in the `RUNNING` state. Schedule this 
 cron job, to make them ready again:
 
 ```console
-python manage.py requeue_stuck_tasks --queue-name='*' --min-age-minutes=60
+python manage.py requeue_stuck_tasks --queue-name='*' --min-age-minutes=60 --max-attempts=3
 ```
 
 - `--queue-name`: comma-separated queues, or `'*'` for all. Defaults to `default` only.
@@ -98,10 +98,13 @@ python manage.py requeue_stuck_tasks --queue-name='*' --min-age-minutes=60
   default. Keep it above the duration of the longest task: the command cannot tell whether the
   worker is alive, so a task still running past it runs twice.
 - `--backend`: alias of the backend in `TASKS`, `default` when omitted.
-- `--dry-run`: only show how many tasks would be requeued.
+- `--max-attempts`: mark a stuck task as failed, instead of requeuing it, when workers have already
+  claimed it this many times. Unlimited by default, so set it when scheduling the command: a task
+  that kills its worker is otherwise requeued forever, interrupting the tasks that run beside it.
+  `task_finished` is not sent for the tasks marked as failed.
+- `--dry-run`: only show how many tasks would be requeued or marked as failed.
 
-Make tasks idempotent before using it, as the killed worker may have executed part of them. There
-is no limit to how many times a task is requeued.
+Make tasks idempotent before using it, as the killed worker may have executed part of them.
 
 ## Observability
 

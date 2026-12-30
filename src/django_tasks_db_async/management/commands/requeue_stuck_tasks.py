@@ -5,9 +5,10 @@ from datetime import timedelta
 from typing import Any
 
 from django.core.management.base import BaseCommand
+from django.db import router
 from django.utils import timezone
 from django_tasks_db.compat import DEFAULT_TASK_BACKEND_ALIAS, DEFAULT_TASK_QUEUE_NAME, TaskResultStatus
-from django_tasks_db.management.commands.db_worker import valid_backend_name
+from django_tasks_db.management.commands.db_worker import valid_backend_name, valid_max_tasks
 from django_tasks_db.models import DBTaskResult
 
 from django_tasks_db_async._compat import override
@@ -49,9 +50,15 @@ class Command(BaseCommand):
             help="How long ago (in minutes) a running task must have started to be requeued. Must exceed the duration of the longest task (default: %(default)r)",  # noqa: E501
         )
         parser.add_argument(
+            "--max-attempts",
+            default=None,
+            type=valid_max_tasks,
+            help="Mark a stuck task as failed, instead of requeuing it, when workers have already claimed it this many times (default: unlimited)",  # noqa: E501
+        )
+        parser.add_argument(
             "--dry-run",
             action="store_true",
-            help="Don't requeue the tasks, just show how many would be requeued",
+            help="Don't change the tasks, just show how many would be requeued or marked as failed",
         )
 
     # Deliberately narrows the inherited handle() to the parsed options.
@@ -62,17 +69,40 @@ class Command(BaseCommand):
         backend_name: str,
         queue_name: str,
         min_age_minutes: int,
+        max_attempts: int | None,
         dry_run: bool,
         **_options: Any,
     ) -> None:
-        """Requeue the stuck tasks with a single query, so that one finishing meanwhile is not requeued."""
-        tasks = DBTaskResult.objects.running().filter(
-            backend_name=backend_name,
-            started_at__lte=timezone.now() - timedelta(minutes=min_age_minutes),
+        """Requeue or fail the stuck tasks with queries that check their status, to skip the ones that finish."""
+        # Also count on the database that is updated, as a replica may be outdated.
+        tasks = (
+            DBTaskResult.objects.using(router.db_for_write(DBTaskResult))
+            .running()
+            .filter(
+                backend_name=backend_name,
+                started_at__lte=timezone.now() - timedelta(minutes=min_age_minutes),
+            )
         )
         queue_names = queue_name.split(",")
         if "*" not in queue_names:
             tasks = tasks.filter(queue_name__in=queue_names)
+
+        if max_attempts is not None:
+            # Each claim adds a worker ID, and databases have no common function for the length of an array.
+            has_attempts_left = f"worker_ids__{max_attempts - 1}__isnull"
+            exhausted = tasks.filter(**{has_attempts_left: False})
+            tasks = tasks.filter(**{has_attempts_left: True})
+            if dry_run:
+                self.stdout.write(f"Would mark {exhausted.count()} task(s) as failed")
+            else:
+                failed = exhausted.update(
+                    status=TaskResultStatus.FAILED,
+                    finished_at=timezone.now(),
+                    return_value=None,
+                    exception_class_path="builtins.RuntimeError",
+                    traceback=f"RuntimeError: The task was still running after {max_attempts} or more attempts\n",
+                )
+                self.stdout.write(f"Marked {failed} task(s) as failed")
 
         if dry_run:
             self.stdout.write(f"Would requeue {tasks.count()} task(s)")

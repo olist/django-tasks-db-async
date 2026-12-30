@@ -10,7 +10,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - `requeue_stuck_tasks` command, which makes the tasks that have been in the `RUNNING` state for
-  too long, such as the ones of a worker that was killed, ready to run again.
+  too long, such as the ones of a worker that was killed, ready to run again. With
+  `--max-attempts`, it marks the ones that were already claimed that many times as failed.
 
 ### Changed
 
