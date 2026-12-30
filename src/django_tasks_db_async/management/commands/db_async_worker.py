@@ -88,13 +88,14 @@ async def database_thread() -> AsyncGenerator[None, None]:
 class Worker:
     """Async worker that claims ready tasks in batches and hands them to a pool of consumers."""
 
-    def __init__(
+    def __init__(  # noqa: PLR0913
         self,
         worker_id: str,
         backend_name: str,
         interval: float,
         *,
         concurrency: int = 1,
+        excluded_queue_names: Sequence[str] = (),
         suppress_polling_instrumentation: bool = False,
     ) -> None:
         """Initialize the worker with a unique ID, target backend, polling interval, and concurrency."""
@@ -106,6 +107,7 @@ class Worker:
 
         self.interval = interval
         self.concurrency = concurrency
+        self.excluded_queue_names = excluded_queue_names
         self._polling_context = suppress_instrumentation if suppress_polling_instrumentation else nullcontext
         self._tasks_run = 0
         # Tasks claimed and not finished yet, whether queued or running.
@@ -119,8 +121,10 @@ class Worker:
         # Command.handle() rejects the option when suppress_instrumentation is missing.
         with self._polling_context(), transaction.atomic():  # pyrefly: ignore[not-callable]
             tasks = DBTaskResult.objects.ready().filter(backend_name=self.backend_name)
-            if queue_names != ["*"]:
+            if "*" not in queue_names:
                 tasks = tasks.filter(queue_name__in=queue_names)
+            if self.excluded_queue_names:
+                tasks = tasks.exclude(queue_name__in=self.excluded_queue_names)
 
             claimed = list(tasks.select_for_update(skip_locked=True, no_key=True)[:limit])
             for task in claimed:
@@ -357,6 +361,13 @@ class Command(BaseCommand):
             help="The queues to process. Separate multiple with a comma. To process all queues, use '*' (default: %(default)r)",  # noqa: E501
         )
         parser.add_argument(
+            "--exclude-queues",
+            nargs="?",
+            default="",
+            type=str,
+            help="Queues to exclude. Separate multiple with a comma. Can only be used with --queue-name='*'.",
+        )
+        parser.add_argument(
             "--interval",
             nargs="?",
             default=1,
@@ -414,6 +425,7 @@ class Command(BaseCommand):
         self,
         *,
         queue_name: str,
+        exclude_queues: str | None,
         interval: float,
         batch: bool,
         backend_name: str,
@@ -436,6 +448,10 @@ class Command(BaseCommand):
             msg = "--concurrency must be at least 1"
             raise CommandError(msg)
 
+        if exclude_queues and "*" not in queue_name.split(","):
+            msg = "--exclude-queues can only be used with --queue-name=*"
+            raise CommandError(msg)
+
         if reload and batch:
             logger.warning("Warning: --reload and --batch cannot be specified together. Disabling autoreload.")
             reload = False
@@ -450,6 +466,7 @@ class Command(BaseCommand):
                 runner.run(
                     self.ahandle(
                         queue_name=queue_name,
+                        exclude_queues=exclude_queues,
                         interval=interval,
                         batch=batch,
                         backend_name=backend_name,
@@ -477,18 +494,21 @@ class Command(BaseCommand):
         max_tasks: int | None,
         worker_id: str,
         concurrency: int,
+        exclude_queues: str | None = None,
         suppress_polling_instrumentation: bool = False,
     ) -> None:
         """Run a Worker with concurrency consumers and wire SIGTERM/SIGINT for graceful shutdown."""
         queue_names = queue_name.split(",")
+        excluded_queue_names = exclude_queues.split(",") if exclude_queues else []
         stop_sign = asyncio.Event()
 
         logger.info(
-            "Starting db_async_worker worker_id=%r backend_name=%r queue_names=%r"
+            "Starting db_async_worker worker_id=%r backend_name=%r queue_names=%r excluded_queue_names=%r"
             " concurrency=%r interval=%r batch=%r max_tasks=%r",
             worker_id,
             backend_name,
             queue_names,
+            excluded_queue_names,
             concurrency,
             interval,
             batch,
@@ -514,5 +534,6 @@ class Command(BaseCommand):
             backend_name,
             interval,
             concurrency=concurrency,
+            excluded_queue_names=excluded_queue_names,
             suppress_polling_instrumentation=suppress_polling_instrumentation,
         ).run(queue_names, batch=batch, stop_sign=stop_sign, max_tasks=max_tasks)

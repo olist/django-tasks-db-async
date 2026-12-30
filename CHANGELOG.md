@@ -22,6 +22,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `--queue-name` processes all queues when `*` is one of several names, as `db_worker` does.
+  It used to look for a queue named `*`.
 - `db_async_worker` reuses database connections between tasks when `CONN_MAX_AGE` allows it.
   Each task used to run in a new thread, so its connection was never reused, and was left
   open instead of being closed when the task finished. The worker now also closes its
@@ -32,6 +34,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - Python 3.15 support (with Django 6.1).
+- `--exclude-queues` option to `db_async_worker`, mirroring the same option in `db_worker`:
+  the queues to skip when `--queue-name` is `*`.
 - `--suppress-polling-instrumentation` flag to `db_async_worker`, which suppresses the
   OpenTelemetry instrumentation of the queries that poll the queue and claim tasks. Requires
   the new `instrumentation` extra (`opentelemetry-instrumentation` 0.55b0 or newer).

@@ -83,6 +83,7 @@ python manage.py db_async_worker
 | Option | Default | Description |
 |---|---|---|
 | `--queue-name` | `default` | Queue(s) to process. Separate multiple with a comma. Use `*` to process all queues. |
+| `--exclude-queues` | none | Queue(s) to skip. Separate multiple with a comma. Can only be used with `--queue-name='*'`. |
 | `--interval` | `1` | Seconds to wait when the queue is empty before polling again. |
 | `--concurrency` | `10` | Maximum number of tasks running at the same time. |
 | `--batch` | `False` | Process all outstanding tasks and exit. |
@@ -118,6 +119,12 @@ Process tasks from specific queues:
 
 ```console
 python manage.py db_async_worker --queue-name=default,emails,notifications
+```
+
+Process tasks from all queues, except some:
+
+```console
+python manage.py db_async_worker --queue-name='*' --exclude-queues=emails,notifications
 ```
 
 Run in batch mode — process outstanding tasks and exit (useful for cron jobs):
