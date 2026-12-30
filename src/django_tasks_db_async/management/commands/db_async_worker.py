@@ -8,25 +8,22 @@ import random
 import signal
 import sys
 import threading
-from argparse import ArgumentParser, BooleanOptionalAction
+from argparse import ArgumentParser
 from collections.abc import AsyncGenerator, Sequence
 from contextlib import asynccontextmanager, nullcontext
 from typing import TYPE_CHECKING, Any, cast
 
 from asgiref.sync import ThreadSensitiveContext, sync_to_async
-from django.conf import settings
 from django.core.exceptions import SuspiciousOperation
-from django.core.management.base import BaseCommand, CommandError
+from django.core.management.base import CommandError
 from django.db import close_old_connections, connections, transaction
 from django.utils.autoreload import DJANGO_AUTORELOAD_ENV, run_with_reloader
-from django.utils.crypto import get_random_string
 from django_tasks_db.compat import (
-    DEFAULT_TASK_BACKEND_ALIAS,
-    DEFAULT_TASK_QUEUE_NAME,
     TaskContext,
     task_finished,
     task_started,
 )
+from django_tasks_db.management.commands.db_worker import Command as DBWorkerCommand
 from django_tasks_db.models import DBTaskResult
 from opentelemetry import trace
 from opentelemetry.semconv._incubating.attributes.messaging_attributes import (
@@ -352,68 +349,15 @@ class Worker:
                 self._tasks_run += 1
 
 
-class Command(BaseCommand):
-    """Management command that parses arguments and runs the async worker pool."""
+class Command(DBWorkerCommand):
+    """Management command that takes the options of db_worker, and its own, and runs the async worker pool."""
 
     help = "Run an async worker that processes tasks from the database."
 
     @override
     def add_arguments(self, parser: ArgumentParser) -> None:
-        """Register CLI arguments for queue, interval, concurrency, and worker identity."""
-        parser.add_argument(
-            "--queue-name",
-            nargs="?",
-            default=DEFAULT_TASK_QUEUE_NAME,
-            type=str,
-            help="The queues to process. Separate multiple with a comma. To process all queues, use '*' (default: %(default)r)",  # noqa: E501
-        )
-        parser.add_argument(
-            "--exclude-queues",
-            nargs="?",
-            default="",
-            type=str,
-            help="Queues to exclude. Separate multiple with a comma. Can only be used with --queue-name='*'.",
-        )
-        parser.add_argument(
-            "--interval",
-            nargs="?",
-            default=1,
-            type=float,
-            help="The interval (in seconds) to wait, when there are no tasks in the queue, before checking for tasks again (default: %(default)r)",  # noqa: E501
-        )
-        parser.add_argument(
-            "--batch",
-            action="store_true",
-            help="Process all outstanding tasks, then exit. Can be used in combination with --max-tasks.",
-        )
-        parser.add_argument(
-            "--backend",
-            nargs="?",
-            default=DEFAULT_TASK_BACKEND_ALIAS,
-            type=str,
-            dest="backend_name",
-            help="The backend to operate on (default: %(default)r)",
-        )
-        parser.add_argument(
-            "--no-startup-delay",
-            action="store_false",
-            dest="startup_delay",
-            help="Don't add a small delay at startup.",
-        )
-        parser.add_argument(
-            "--max-tasks",
-            nargs="?",
-            default=None,
-            type=int,
-            help="If provided, the maximum number of tasks the worker will execute before exiting.",
-        )
-        parser.add_argument(
-            "--worker-id",
-            nargs="?",
-            type=str,
-            help="Worker id. MUST be unique across worker pool (default: auto-generate)",
-            default=get_random_string(32),
-        )
+        """Register the options of db_worker and the ones that only the async worker has."""
+        super().add_arguments(parser)
         parser.add_argument(
             "--concurrency",
             type=int,
@@ -421,20 +365,14 @@ class Command(BaseCommand):
             help="Maximum number of concurrent operations (default: %(default)r)",
         )
         parser.add_argument(
-            "--reload",
-            action=BooleanOptionalAction,
-            default=settings.DEBUG,
-            help="Reload the worker on code changes. Not recommended for production as tasks may not be stopped cleanly (default: DEBUG)",  # noqa: E501
-        )
-        parser.add_argument(
             "--suppress-polling-instrumentation",
             action="store_true",
             help="Do not create telemetry for the queries that poll the queue and claim tasks. Requires the 'instrumentation' extra.",  # noqa: E501
         )
 
-    # Deliberately narrows BaseCommand.handle(*args, **options) to the parsed options.
+    # Deliberately narrows the inherited handle() to the parsed options, including the ones db_worker lacks.
     @override
-    def handle(  # pyrefly: ignore[bad-override]
+    def handle(  # type: ignore[override]  # pyrefly: ignore[bad-override]
         self,
         *,
         queue_name: str,

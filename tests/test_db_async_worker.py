@@ -1,4 +1,5 @@
 import asyncio
+import inspect
 import threading
 from collections.abc import Callable, Generator
 from typing import Any
@@ -6,7 +7,7 @@ from unittest import mock
 
 import pytest
 from asgiref.sync import async_to_sync, sync_to_async
-from django.core.management import CommandError, call_command
+from django.core.management import BaseCommand, CommandError, call_command
 from django.db import connections
 from django.db.backends.signals import connection_created
 from django.dispatch import Signal
@@ -610,6 +611,16 @@ class TestWorker:
 
 
 class TestCommand:
+    def test_add_arguments_registers_only_options_that_handle_uses(self) -> None:
+        """Test if handle names every option, as one that db_worker adds would otherwise be accepted and ignored."""
+
+        def get_options(command: BaseCommand) -> set[str]:
+            return set(vars(command.create_parser("manage.py", "db_async_worker").parse_args([])))
+
+        parameters = inspect.signature(Command.handle).parameters.values()
+        handled = {parameter.name for parameter in parameters if parameter.kind is parameter.KEYWORD_ONLY}
+        assert get_options(Command()) - get_options(BaseCommand()) == handled
+
     @pytest.mark.django_db(transaction=True)
     def test_handle_batch_processes_task_and_exits(self) -> None:
         """Test if the command runs end to end on every supported Python version."""
@@ -702,6 +713,54 @@ class TestCommand:
             connection_created.disconnect(count_connection)
         assert DBTaskResult.objects.filter(id__in=task_ids, status=TaskResultStatus.SUCCESSFUL).count() == len(task_ids)
         assert len(created) == 2  # noqa: PLR2004
+
+    @pytest.mark.parametrize(
+        ("arg", "message"),
+        [
+            ("--backend=missing", "argument --backend: .*missing"),
+            ("--interval=-1", "argument --interval: Must be zero or greater"),
+            ("--interval=nan", "argument --interval: Must be a finite floating point value"),
+            ("--interval=inf", "argument --interval: Must be a finite floating point value"),
+            ("--interval=soon", "argument --interval: invalid"),
+            ("--max-tasks=0", "argument --max-tasks: Must be greater than zero"),
+            ("--max-tasks=-1", "argument --max-tasks: Must be greater than zero"),
+            ("--worker-id=", "argument --worker-id: Worker id must not be empty"),
+            (f"--worker-id={'w' * 65}", "argument --worker-id: Worker ids must be shorter than 64 characters"),
+        ],
+    )
+    def test_handle_invalid_option_raises_error(self, arg: str, message: str) -> None:
+        """Test if the command rejects invalid values with an error that names the option."""
+        with pytest.raises(CommandError, match=message):
+            call_command("db_async_worker", "--batch", "--no-reload", arg)
+
+    def test_handle_backend_not_in_database_raises_error(self) -> None:
+        """Test if the command rejects a backend whose tasks are not stored in the database."""
+        with (
+            mock.patch(
+                "django_tasks_db.management.commands.db_worker.task_backends",
+                {"default": mock.Mock()},
+            ),
+            pytest.raises(CommandError, match="Backend 'default' is not a database backend"),
+        ):
+            call_command("db_async_worker", "--batch", "--no-reload")
+
+    def test_handle_accepts_boundary_values(self) -> None:
+        """Test if the smallest interval and maximum of tasks, and the longest worker id, reach the worker."""
+        worker_id = "w" * 64
+        with mock.patch(
+            "django_tasks_db_async.management.commands.db_async_worker.Worker",
+            autospec=True,
+        ) as mock_worker:
+            call_command(
+                "db_async_worker",
+                "--batch",
+                "--no-reload",
+                "--interval=0",
+                "--max-tasks=1",
+                f"--worker-id={worker_id}",
+            )
+        assert mock_worker.call_args.args == (worker_id, "default", 0)
+        assert mock_worker.return_value.run.call_args.kwargs["max_tasks"] == 1
 
     def test_handle_concurrency_below_one_raises_error(self) -> None:
         """Test if the command rejects a concurrency that would never run a task."""
