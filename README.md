@@ -18,6 +18,7 @@ coding agents integrate and use the library in Django projects.
 - [Installation](#installation)
 - [Configuration](#configuration)
 - [Running the worker](#running-the-worker)
+- [Requeuing stuck tasks](#requeuing-stuck-tasks)
 - [OpenTelemetry](#opentelemetry)
 - [License](#license)
 
@@ -169,6 +170,29 @@ LOGGING = {
     },
 }
 ```
+
+## Requeuing stuck tasks
+
+When a worker is killed, the tasks it was running stay in the `RUNNING` state, and no worker picks
+them up again. Run the `requeue_stuck_tasks` management command periodically, e.g. in a cron job, to
+make them ready again:
+
+```console
+python manage.py requeue_stuck_tasks --queue-name='*' --min-age-minutes=60
+```
+
+| Option | Default | Description |
+|---|---|---|
+| `--queue-name` | `default` | Queue(s) to process. Separate multiple with a comma. Use `*` to process all queues. |
+| `--min-age-minutes` | `30` | How long ago, in minutes, a running task must have started to be requeued. Must be 0 or greater. |
+| `--backend` | `default` | Backend alias to operate on (as configured in `TASKS`). Must be a database backend. |
+| `--dry-run` | `False` | Show how many tasks would be requeued, without changing them. |
+
+> [!WARNING]
+> The command only knows when a task started, not whether its worker is still alive. A task that
+> takes longer than `--min-age-minutes` is requeued while it runs, and then runs twice. Set the
+> option higher than the duration of your longest task, and make tasks idempotent: a killed worker may
+> have already executed part of them. There is no limit to how many times a task is requeued.
 
 ## OpenTelemetry
 

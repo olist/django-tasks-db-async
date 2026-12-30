@@ -1,6 +1,6 @@
 ---
 name: django-tasks-db-async
-description: Official django-tasks-db-async usage guidance. Use when integrating, running, or troubleshooting the db_async_worker command in a Django project, including queues, concurrency, batch mode, reload, shutdown, signals, and OpenTelemetry tracing.
+description: Official django-tasks-db-async usage guidance. Use when integrating, running, or troubleshooting the db_async_worker and requeue_stuck_tasks commands in a Django project, including queues, concurrency, batch mode, reload, shutdown, stuck tasks, signals, and OpenTelemetry tracing.
 ---
 
 # django-tasks-db-async
@@ -84,6 +84,25 @@ finish, so give the process a long enough termination grace period. A second sig
 running tasks, which are recorded as failed; regular functions cannot be cancelled, so the
 worker still waits for them, but records them as failed. A third one kills the process.
 
+## Requeue stuck tasks
+
+The tasks of a worker that is killed stay in the `RUNNING` state. Schedule this command, e.g. in a
+cron job, to make them ready again:
+
+```console
+python manage.py requeue_stuck_tasks --queue-name='*' --min-age-minutes=60
+```
+
+- `--queue-name`: comma-separated queues, or `'*'` for all. Defaults to `default` only.
+- `--min-age-minutes`: how long ago a running task must have started to be requeued, 30 by
+  default. Keep it above the duration of the longest task: the command cannot tell whether the
+  worker is alive, so a task still running past it runs twice.
+- `--backend`: alias of the backend in `TASKS`, `default` when omitted.
+- `--dry-run`: only show how many tasks would be requeued.
+
+Make tasks idempotent before using it, as the killed worker may have executed part of them. There
+is no limit to how many times a task is requeued.
+
 ## Observability
 
 Each execution creates an OpenTelemetry `CONSUMER` span using the active
@@ -100,6 +119,7 @@ executions, including their queries, are still traced.
   `LOGGING`, with the `INFO` level and a handler. The command does not configure logging, and
   ignores `--verbosity`.
 - Tasks stay ready: check that `--queue-name` and `--backend` match the enqueued task.
+- Tasks stay running after a worker was killed: schedule `requeue_stuck_tasks`.
 - Import error mentioning the `compat` extra: Django is older than 6.0 and the extra is
   not installed.
 - Polling is still traced with `--suppress-polling-instrumentation`: check that
