@@ -7,6 +7,7 @@ import pytest
 from asgiref.sync import async_to_sync, sync_to_async
 from django.core.management import CommandError, call_command
 from django.db import connections
+from django.db.backends.signals import connection_created
 from django.dispatch import Signal
 from django.test import override_settings
 from django_tasks_db.compat import Task, TaskResultStatus, task_finished, task_started
@@ -18,7 +19,12 @@ from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
 from django_tasks_db_async._compat import task
-from django_tasks_db_async.management.commands.db_async_worker import Command, Worker
+from django_tasks_db_async.management.commands.db_async_worker import (
+    Command,
+    Worker,
+    database_thread,
+    releasing_connections,
+)
 
 pytestmark = pytest.mark.django_db
 
@@ -32,6 +38,46 @@ def _noop_task() -> str:
 async def _failing_task() -> None:
     msg = "task error"
     raise ValueError(msg)
+
+
+class TestReleasingConnections:
+    def test_releasing_connections_closes_old_connections_before_and_after_the_block(self) -> None:
+        """Test if releasing_connections drops old connections around the block, also when it raises."""
+
+        async def fail() -> None:
+            async with releasing_connections():
+                assert mock_close.call_count == 1
+                msg = "block error"
+                raise ValueError(msg)
+
+        with (
+            mock.patch(
+                "django_tasks_db_async.management.commands.db_async_worker.close_old_connections",
+            ) as mock_close,
+            pytest.raises(ValueError, match="block error"),
+        ):
+            async_to_sync(fail)()
+        assert mock_close.call_count == 2  # noqa: PLR2004
+
+
+class TestDatabaseThread:
+    def test_database_thread_closes_the_connections_of_the_thread_at_the_end(self) -> None:
+        """Test if database_thread closes all the connections when the block ends, also when it raises."""
+
+        async def fail() -> None:
+            async with database_thread():
+                mock_connections.close_all.assert_not_called()
+                msg = "block error"
+                raise ValueError(msg)
+
+        with (
+            mock.patch(
+                "django_tasks_db_async.management.commands.db_async_worker.connections",
+            ) as mock_connections,
+            pytest.raises(ValueError, match="block error"),
+        ):
+            async_to_sync(fail)()
+        mock_connections.close_all.assert_called_once_with()
 
 
 class TestWorker:
@@ -53,6 +99,14 @@ class TestWorker:
             "django_tasks_db_async.management.commands.db_async_worker.close_old_connections",
         ) as mock_close:
             yield mock_close
+
+    @pytest.fixture(autouse=True)
+    def mock_close_all(self) -> Generator[mock.Mock, Any]:
+        """Keep the connection of the test, which the worker shares when it runs in the thread of the test."""
+        with mock.patch(
+            "django_tasks_db_async.management.commands.db_async_worker.connections",
+        ) as mock_connections:
+            yield mock_connections.close_all
 
     @pytest.fixture
     def instrumented_database(self, span_exporter: InMemorySpanExporter) -> Generator[None, Any]:
@@ -145,7 +199,8 @@ class TestWorker:
         with mock.patch.object(worker, "run_task") as mock_run_task:
             async_to_sync(worker.run)(["*"], batch=True, stop_sign=asyncio.Event())
         mock_run_task.assert_not_awaited()
-        mock_close_old_connections.assert_called_once()
+        # Before and after the only poll.
+        assert mock_close_old_connections.call_count == 2  # noqa: PLR2004
 
     def test_run_wildcard_queue_processes_tasks_from_any_queue(self) -> None:
         """Test if run with queue_names=['*'] processes tasks regardless of their queue."""
@@ -162,7 +217,8 @@ class TestWorker:
         with mock.patch.object(worker, "run_task") as mock_run_task:
             async_to_sync(worker.run)(["my-queue"], batch=True, stop_sign=asyncio.Event())
         mock_run_task.assert_not_awaited()
-        mock_close_old_connections.assert_called_once()
+        # Before and after the only poll.
+        assert mock_close_old_connections.call_count == 2  # noqa: PLR2004
 
     def test_run_batch_mode_processes_all_available_tasks_then_exits(
         self,
@@ -174,8 +230,15 @@ class TestWorker:
         with mock.patch.object(worker, "run_task") as mock_run_task:
             async_to_sync(worker.run)(["*"], batch=True, stop_sign=asyncio.Event())
         assert mock_run_task.await_count == len(enqueued_tasks)
-        # One per task run, one per poll: a poll per task and the one that finds the queue empty.
-        assert mock_close_old_connections.call_count == 2 * len(enqueued_tasks) + 1
+        # Two per task run, two per poll: a poll per task and the one that finds the queue empty.
+        assert mock_close_old_connections.call_count == 4 * len(enqueued_tasks) + 2
+
+    def test_run_closes_the_connections_of_its_threads_when_it_stops(self, mock_close_all: mock.Mock) -> None:
+        """Test if run closes the connections of the poller and of each consumer before exiting."""
+        concurrency = 3
+        worker = Worker("w-00", "default", interval=0, concurrency=concurrency)
+        async_to_sync(worker.run)(["*"], batch=True, stop_sign=asyncio.Event())
+        assert mock_close_all.call_count == concurrency + 1
 
     def test_run_runs_tasks_concurrently(self) -> None:
         """Test if run executes as many tasks at the same time as the concurrency allows."""
@@ -472,6 +535,24 @@ class TestCommand:
             pytest.raises(CommandError, match=r"django-tasks-db-async\[instrumentation\]"),
         ):
             call_command("db_async_worker", "--batch", "--no-reload", "--suppress-polling-instrumentation")
+
+    @pytest.mark.django_db(transaction=True)
+    def test_handle_reuses_persistent_connections_between_tasks(self) -> None:
+        """Test if the command opens one connection to poll and one per consumer when CONN_MAX_AGE allows it."""
+        task_ids = [_noop_task.enqueue().id for _ in range(3)]
+        created = []
+
+        def count_connection(**_kwargs: object) -> None:
+            created.append(1)
+
+        connection_created.connect(count_connection)
+        try:
+            with mock.patch.dict(connections.settings["default"], {"CONN_MAX_AGE": None}):
+                call_command("db_async_worker", batch=True, reload=False, concurrency=1)
+        finally:
+            connection_created.disconnect(count_connection)
+        assert DBTaskResult.objects.filter(id__in=task_ids, status=TaskResultStatus.SUCCESSFUL).count() == len(task_ids)
+        assert len(created) == 2  # noqa: PLR2004
 
     def test_handle_concurrency_below_one_raises_error(self) -> None:
         """Test if the command rejects a concurrency that would never run a task."""

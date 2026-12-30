@@ -21,6 +21,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `db_async_worker` reuses database connections between tasks when `CONN_MAX_AGE` allows it.
+  Each task used to run in a new thread, so its connection was never reused, and was left
+  open instead of being closed when the task finished. The worker now also closes its
+  connections when it stops.
 - `db_async_worker` no longer crashes on startup on Python 3.10 and 3.11, where
   `asyncio.Runner` and/or `asyncio.eager_task_factory` are unavailable.
 
