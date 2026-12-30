@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- `db_async_worker` polls the queue from a single coroutine, instead of one per
+  `--concurrency` slot, and claims in one transaction as many tasks as there are idle slots.
+  An idle worker now runs one polling query per `--interval`, whatever its concurrency. As a
+  consequence, a new task can wait up to `--interval` to start; lower it if that matters.
+- Tasks are claimed with the `--worker-id` itself: the `worker_ids` of a task and the
+  `messaging.client.id` span attribute no longer end in a `-NN` suffix.
+- `--max-tasks` is now the total number of tasks the process executes. It used to stop the
+  process when any of its `--concurrency` coroutines reached the limit, so more tasks ran.
+- `db_async_worker` rejects a `--concurrency` lower than 1, instead of running no task.
+
 ### Fixed
 
 - `db_async_worker` no longer crashes on startup on Python 3.10 and 3.11, where

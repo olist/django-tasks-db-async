@@ -1,11 +1,10 @@
 import asyncio
-import itertools
-from collections.abc import Callable, Generator, Iterator
+from collections.abc import Callable, Generator
 from typing import Any
 from unittest import mock
 
 import pytest
-from asgiref.sync import async_to_sync
+from asgiref.sync import async_to_sync, sync_to_async
 from django.core.management import CommandError, call_command
 from django.db import connections
 from django.dispatch import Signal
@@ -69,23 +68,38 @@ class TestWorker:
             instrumentor.uninstrument()
             connections.close_all()
 
-    # --- _claim_task ---
+    # --- _claim_tasks ---
 
     @pytest.mark.django_db(transaction=True)
     @pytest.mark.usefixtures("instrumented_database")
-    def test_claim_task_creates_spans_by_default(self, span_exporter: InMemorySpanExporter) -> None:
+    def test_claim_tasks_creates_spans_by_default(self, span_exporter: InMemorySpanExporter) -> None:
         """Test if polling an empty queue is still traced without the option."""
         worker = Worker("w-00", "default", interval=0)
-        assert async_to_sync(worker._claim_task)(["*"]) is None  # noqa: SLF001
+        assert async_to_sync(worker._claim_tasks)(["*"], 1) == []  # noqa: SLF001
         assert "SELECT" in [span.name for span in span_exporter.get_finished_spans()]
 
     @pytest.mark.django_db(transaction=True)
     @pytest.mark.usefixtures("instrumented_database")
-    def test_claim_task_empty_queue_creates_no_spans_when_suppressed(self, span_exporter: InMemorySpanExporter) -> None:
+    def test_claim_tasks_empty_queue_creates_no_spans_when_suppressed(
+        self,
+        span_exporter: InMemorySpanExporter,
+    ) -> None:
         """Test if polling an empty queue creates no spans with the option."""
         worker = Worker("w-00", "default", interval=0, suppress_polling_instrumentation=True)
-        assert async_to_sync(worker._claim_task)(["*"]) is None  # noqa: SLF001
+        assert async_to_sync(worker._claim_tasks)(["*"], 1) == []  # noqa: SLF001
         assert not span_exporter.get_finished_spans()
+
+    def test_claim_tasks_claims_up_to_limit_in_queue_order(self) -> None:
+        """Test if _claim_tasks claims the first tasks of the queue, up to limit, and leaves the rest ready."""
+        enqueued_ids = [_noop_task.enqueue().id for _ in range(3)]
+        worker = Worker("w-00", "default", interval=0)
+        claimed = async_to_sync(worker._claim_tasks)(["*"], 2)  # noqa: SLF001
+        assert [str(claimed_task.id) for claimed_task in claimed] == enqueued_ids[:2]
+        for claimed_task in claimed:
+            claimed_task.refresh_from_db()
+            assert claimed_task.status == TaskResultStatus.RUNNING
+            assert claimed_task.worker_ids == ["w-00"]
+        assert [str(ready_task.id) for ready_task in DBTaskResult.objects.ready()] == enqueued_ids[2:]
 
     # --- run ---
 
@@ -113,7 +127,6 @@ class TestWorker:
             ["*"],
             batch=True,
             stop_sign=asyncio.Event(),
-            task_counter=itertools.repeat(None),
         )
         spans = span_exporter.get_finished_spans()
         assert DBTaskResult.objects.get(id=task_result.id).status == status
@@ -130,43 +143,24 @@ class TestWorker:
         """Test if run in batch mode exits without processing when the queue is empty."""
         worker = Worker("w-00", "default", interval=0)
         with mock.patch.object(worker, "run_task") as mock_run_task:
-            async_to_sync(worker.run)(
-                ["*"],
-                batch=True,
-                stop_sign=asyncio.Event(),
-                task_counter=itertools.repeat(None),
-            )
+            async_to_sync(worker.run)(["*"], batch=True, stop_sign=asyncio.Event())
         mock_run_task.assert_not_awaited()
         mock_close_old_connections.assert_called_once()
 
-    def test_run_wildcard_queue_processes_tasks_from_any_queue(
-        self,
-        mock_close_old_connections: mock.Mock,
-    ) -> None:
+    def test_run_wildcard_queue_processes_tasks_from_any_queue(self) -> None:
         """Test if run with queue_names=['*'] processes tasks regardless of their queue."""
-        enqueued_tasks = [_noop_task.using(queue_name="other").enqueue()]
+        _noop_task.using(queue_name="other").enqueue()
         worker = Worker("w-00", "default", interval=0)
         with mock.patch.object(worker, "run_task") as mock_run_task:
-            async_to_sync(worker.run)(
-                ["*"],
-                batch=True,
-                stop_sign=asyncio.Event(),
-                task_counter=itertools.repeat(None),
-            )
-        assert mock_run_task.await_count == len(enqueued_tasks)
-        assert mock_close_old_connections.call_count == len(enqueued_tasks) + 1
+            async_to_sync(worker.run)(["*"], batch=True, stop_sign=asyncio.Event())
+        mock_run_task.assert_awaited_once()
 
     def test_run_specific_queue_skips_tasks_in_other_queues(self, mock_close_old_connections: mock.Mock) -> None:
         """Test if run with a specific queue name does not process tasks in other queues."""
         _noop_task.using(queue_name="other").enqueue()
         worker = Worker("w-00", "default", interval=0)
         with mock.patch.object(worker, "run_task") as mock_run_task:
-            async_to_sync(worker.run)(
-                ["my-queue"],
-                batch=True,
-                stop_sign=asyncio.Event(),
-                task_counter=itertools.repeat(None),
-            )
+            async_to_sync(worker.run)(["my-queue"], batch=True, stop_sign=asyncio.Event())
         mock_run_task.assert_not_awaited()
         mock_close_old_connections.assert_called_once()
 
@@ -178,38 +172,111 @@ class TestWorker:
         enqueued_tasks = [_noop_task.enqueue(), _noop_task.enqueue()]
         worker = Worker("w-00", "default", interval=0)
         with mock.patch.object(worker, "run_task") as mock_run_task:
-            async_to_sync(worker.run)(
-                ["*"],
-                batch=True,
-                stop_sign=asyncio.Event(),
-                task_counter=itertools.repeat(None),
-            )
+            async_to_sync(worker.run)(["*"], batch=True, stop_sign=asyncio.Event())
         assert mock_run_task.await_count == len(enqueued_tasks)
-        assert mock_close_old_connections.call_count == len(enqueued_tasks) + 1
+        # One per task run, one per poll: a poll per task and the one that finds the queue empty.
+        assert mock_close_old_connections.call_count == 2 * len(enqueued_tasks) + 1
 
-    def test_run_stops_processing_after_max_tasks_is_reached(self, mock_close_old_connections: mock.Mock) -> None:
-        """Test if run stops processing tasks once the max_tasks limit is reached."""
+    def test_run_runs_tasks_concurrently(self) -> None:
+        """Test if run executes as many tasks at the same time as the concurrency allows."""
+        concurrency = 3
+        for _ in range(concurrency):
+            _noop_task.enqueue()
+        worker = Worker("w-00", "default", interval=0, concurrency=concurrency)
+        running = 0
+        all_running = asyncio.Event()
+
+        async def wait_for_the_others(_db_task_result: DBTaskResult) -> None:
+            nonlocal running
+            running += 1
+            if running == concurrency:
+                all_running.set()
+            await asyncio.wait_for(all_running.wait(), timeout=5)
+
+        with mock.patch.object(worker, "run_task", side_effect=wait_for_the_others) as mock_run_task:
+            async_to_sync(worker.run)(["*"], batch=True, stop_sign=asyncio.Event())
+        assert mock_run_task.await_count == concurrency
+
+    def test_run_claims_only_as_many_tasks_as_idle_consumers(self) -> None:
+        """Test if run never holds more claimed tasks than it can run right away."""
+        concurrency = 2
+        task_ids = [_noop_task.enqueue().id for _ in range(5)]
+        worker = Worker("w-00", "default", interval=0, concurrency=concurrency)
+        run_task = worker.run_task
+        claimed_counts = []
+
+        async def count_claimed(db_task_result: DBTaskResult) -> None:
+            claimed_counts.append(await sync_to_async(DBTaskResult.objects.running().count)())
+            await run_task(db_task_result)
+
+        with mock.patch.object(worker, "run_task", side_effect=count_claimed):
+            async_to_sync(worker.run)(["*"], batch=True, stop_sign=asyncio.Event())
+        assert len(claimed_counts) == len(task_ids)
+        assert max(claimed_counts) == concurrency
+        assert DBTaskResult.objects.successful().count() == len(task_ids)
+
+    def test_run_batch_mode_processes_tasks_enqueued_by_running_tasks(self) -> None:
+        """Test if run in batch mode waits for the running tasks, which may enqueue more, before exiting."""
+        _noop_task.enqueue()
+        worker = Worker("w-00", "default", interval=0, concurrency=3)
+        run_task = worker.run_task
+        enqueued_follow_up = False
+
+        async def enqueue_follow_up(db_task_result: DBTaskResult) -> None:
+            nonlocal enqueued_follow_up
+            if not enqueued_follow_up:
+                enqueued_follow_up = True
+                await sync_to_async(_noop_task.enqueue)()
+            await run_task(db_task_result)
+
+        with mock.patch.object(worker, "run_task", side_effect=enqueue_follow_up):
+            async_to_sync(worker.run)(["*"], batch=True, stop_sign=asyncio.Event())
+        assert DBTaskResult.objects.successful().count() == 2  # noqa: PLR2004
+
+    def test_run_raises_after_running_tasks_finish_when_claiming_fails(self) -> None:
+        """Test if run lets the claimed tasks finish, then raises, when polling the queue fails."""
+        task_result = _noop_task.enqueue()
+        worker = Worker("w-00", "default", interval=0, concurrency=2)
+        claim_tasks = worker._claim_tasks  # noqa: SLF001
+        run_task = worker.run_task
+        claim_failed = asyncio.Event()
+        claims = 0
+
+        async def fail_second_claim(queue_names: list[str], limit: int) -> list[DBTaskResult]:
+            nonlocal claims
+            claims += 1
+            if claims == 1:
+                return await claim_tasks(queue_names, limit)
+            claim_failed.set()
+            msg = "database is down"
+            raise RuntimeError(msg)
+
+        async def run_after_claim_fails(db_task_result: DBTaskResult) -> None:
+            await claim_failed.wait()
+            await run_task(db_task_result)
+
+        async def run() -> None:
+            await asyncio.wait_for(worker.run(["*"], batch=False, stop_sign=asyncio.Event()), timeout=5)
+
+        with (
+            mock.patch.object(worker, "_claim_tasks", fail_second_claim),
+            mock.patch.object(worker, "run_task", side_effect=run_after_claim_fails),
+            pytest.RaisesGroup(pytest.RaisesExc(RuntimeError, match="database is down")),
+        ):
+            async_to_sync(run)()
+        assert DBTaskResult.objects.get(id=task_result.id).status == TaskResultStatus.SUCCESSFUL
+
+    @pytest.mark.parametrize("concurrency", [1, 4])
+    def test_run_stops_processing_after_max_tasks_is_reached(self, concurrency: int) -> None:
+        """Test if run stops claiming tasks once the max_tasks limit is reached, whatever the concurrency."""
+        max_tasks = 2
         for _ in range(5):
             _noop_task.enqueue()
-        worker = Worker("w-00", "default", interval=0)
-        stop = asyncio.Event()
-        counter_yields = [None, None]
-
-        def dummy_counter() -> Iterator[None]:
-            for i, _ in enumerate(counter_yields):
-                if i == len(counter_yields) - 1:
-                    stop.set()
-                yield
-
+        worker = Worker("w-00", "default", interval=0, concurrency=concurrency)
         with mock.patch.object(worker, "run_task") as mock_run_task:
-            async_to_sync(worker.run)(
-                ["*"],
-                batch=True,
-                stop_sign=stop,
-                task_counter=dummy_counter(),
-            )
-        assert mock_run_task.await_count == len(counter_yields)
-        assert mock_close_old_connections.call_count == len(counter_yields)
+            async_to_sync(worker.run)(["*"], batch=False, stop_sign=asyncio.Event(), max_tasks=max_tasks)
+        assert mock_run_task.await_count == max_tasks
+        assert DBTaskResult.objects.ready().count() == 5 - max_tasks
 
     def test_run_stops_processing_when_stop_sign_is_set(self, mock_close_old_connections: mock.Mock) -> None:
         """Test if run exits immediately when stop_sign is already set, without processing tasks."""
@@ -218,57 +285,55 @@ class TestWorker:
         stop_sign = asyncio.Event()
         stop_sign.set()
         with mock.patch.object(worker, "run_task") as mock_run_task:
-            async_to_sync(worker.run)(
-                ["*"],
-                batch=False,
-                stop_sign=stop_sign,
-                task_counter=itertools.repeat(None),
-            )
+            async_to_sync(worker.run)(["*"], batch=False, stop_sign=stop_sign)
         mock_run_task.assert_not_awaited()
         mock_close_old_connections.assert_not_called()
+
+    def test_run_waits_for_running_tasks_when_stop_sign_is_set(self) -> None:
+        """Test if run lets the tasks already claimed finish after stop_sign is set, and claims no more."""
+        task_ids = [_noop_task.enqueue().id for _ in range(2)]
+        worker = Worker("w-00", "default", interval=0)
+        stop_sign = asyncio.Event()
+        run_task = worker.run_task
+
+        async def stop_then_run(db_task_result: DBTaskResult) -> None:
+            stop_sign.set()
+            await run_task(db_task_result)
+
+        with mock.patch.object(worker, "run_task", side_effect=stop_then_run):
+            async_to_sync(worker.run)(["*"], batch=False, stop_sign=stop_sign)
+        assert [str(result.id) for result in DBTaskResult.objects.successful()] == task_ids[:1]
+        assert [str(result.id) for result in DBTaskResult.objects.ready()] == task_ids[1:]
 
     def test_run_non_batch_sleeps_interval_when_queue_is_empty(self) -> None:
         """Test if run sleeps for the configured interval when no task is found in the queue."""
         interval = 5.0
         worker = Worker("w-00", "default", interval=interval)
         stop = asyncio.Event()
-        slept = False
 
-        async def sleep_and_stop(_duration: float) -> None:
-            nonlocal slept
-            if not slept:
-                slept = True
-            else:
-                stop.set()
+        async def stop_worker(_duration: float) -> None:
+            stop.set()
 
-        with mock.patch("asyncio.sleep", side_effect=sleep_and_stop) as mock_sleep:
-            async_to_sync(worker.run)(
-                ["*"],
-                batch=False,
-                stop_sign=stop,
-                task_counter=itertools.repeat(None),
-            )
-        assert mock_sleep.await_args_list == [mock.ANY, mock.call(pytest.approx(interval))]
+        with mock.patch("asyncio.sleep", side_effect=stop_worker) as mock_sleep:
+            async_to_sync(worker.run)(["*"], batch=False, stop_sign=stop)
+        assert mock_sleep.await_args_list == [mock.call(pytest.approx(interval))]
 
     def test_run_non_batch_does_not_sleep_interval_after_processing_task(self) -> None:
-        """Test if run does not sleep for the configured interval after a task is processed."""
+        """Test if run polls again right away, without sleeping, after claiming all the tasks it asked for."""
         _noop_task.enqueue()
         worker = Worker("w-00", "default", interval=5.0)
         stop = asyncio.Event()
 
-        def dummy_counter() -> Iterator[None]:
+        async def stop_worker(_db_task_result: DBTaskResult) -> None:
             stop.set()
-            yield
 
-        with mock.patch("asyncio.sleep") as mock_sleep:
-            async_to_sync(worker.run)(
-                ["*"],
-                batch=False,
-                stop_sign=stop,
-                task_counter=dummy_counter(),
-            )
+        with (
+            mock.patch("asyncio.sleep") as mock_sleep,
+            mock.patch.object(worker, "run_task", side_effect=stop_worker),
+        ):
+            async_to_sync(worker.run)(["*"], batch=False, stop_sign=stop)
 
-        mock_sleep.assert_awaited_once()
+        mock_sleep.assert_not_awaited()
 
     @pytest.fixture
     def signal_collector(self) -> Generator[Callable[[Signal], list], Any]:
@@ -392,7 +457,13 @@ class TestCommand:
             autospec=True,
         ) as mock_worker:
             call_command("db_async_worker", "--batch", "--no-reload", "--concurrency=1", *args)
-        mock_worker.assert_called_once_with(mock.ANY, "default", 1, suppress_polling_instrumentation=expected)
+        mock_worker.assert_called_once_with(
+            mock.ANY,
+            "default",
+            1,
+            concurrency=1,
+            suppress_polling_instrumentation=expected,
+        )
 
     def test_handle_suppress_polling_instrumentation_without_extra_raises_error(self) -> None:
         """Test if the option fails with a clear error when opentelemetry-instrumentation is missing."""
@@ -401,6 +472,11 @@ class TestCommand:
             pytest.raises(CommandError, match=r"django-tasks-db-async\[instrumentation\]"),
         ):
             call_command("db_async_worker", "--batch", "--no-reload", "--suppress-polling-instrumentation")
+
+    def test_handle_concurrency_below_one_raises_error(self) -> None:
+        """Test if the command rejects a concurrency that would never run a task."""
+        with pytest.raises(CommandError, match="--concurrency must be at least 1"):
+            call_command("db_async_worker", "--batch", "--no-reload", "--concurrency=0")
 
     def test_ahandle_splits_comma_separated_queue_names(self) -> None:
         """Test if ahandle splits a comma-separated queue_name into individual queue names."""
@@ -418,29 +494,27 @@ class TestCommand:
             ["queue-a", "queue-b"],
             batch=True,
             stop_sign=mock.ANY,
-            task_counter=mock.ANY,
+            max_tasks=1,
         )
         stop_sign = mock_run.await_args_list[0].kwargs["stop_sign"]
-        task_counter = mock_run.await_args_list[0].kwargs["task_counter"]
 
         assert isinstance(stop_sign, asyncio.Event)
         assert stop_sign.is_set() is False
 
-        assert isinstance(task_counter, Iterator)
-        assert next(task_counter) is None
-        assert stop_sign.is_set() is True
-
-    def test_ahandle_creates_concurrency_number_of_workers(self) -> None:
-        """Test if ahandle spawns exactly as many workers as specified by concurrency."""
+    @pytest.mark.django_db(transaction=True)
+    def test_ahandle_runs_one_worker_with_the_given_concurrency(self) -> None:
+        """Test if ahandle runs a single worker, which claims tasks with the id given to the command."""
         concurrency = 3
-        with mock.patch.object(Worker, "run") as mock_run:
-            async_to_sync(Command().ahandle)(
-                queue_name="default",
-                interval=0,
-                batch=True,
-                backend_name="default",
-                max_tasks=0,
-                worker_id="test-worker",
-                concurrency=concurrency,
-            )
-        assert mock_run.await_count == concurrency
+        task_ids = [_noop_task.enqueue().id for _ in range(5)]
+        async_to_sync(Command().ahandle)(
+            queue_name="default",
+            interval=0,
+            batch=True,
+            backend_name="default",
+            max_tasks=None,
+            worker_id="test-worker",
+            concurrency=concurrency,
+        )
+        db_task_results = DBTaskResult.objects.filter(id__in=task_ids)
+        assert {result.status for result in db_task_results} == {TaskResultStatus.SUCCESSFUL}
+        assert {tuple(result.worker_ids) for result in db_task_results} == {("test-worker",)}

@@ -2,15 +2,13 @@
 
 import asyncio
 import gc
-import itertools
 import logging
 import os
-import random
 import signal
 import sys
 import threading
 from argparse import ArgumentParser, BooleanOptionalAction
-from collections.abc import Iterator, Sequence
+from collections.abc import Sequence
 from contextlib import nullcontext
 from typing import TYPE_CHECKING, Any, cast
 
@@ -65,7 +63,7 @@ def _get_duration(db_task_result: DBTaskResult[Any, Any]) -> float | None:
 
 
 class Worker:
-    """Async worker that polls queues, claims tasks atomically, and executes them."""
+    """Async worker that claims ready tasks in batches and hands them to a pool of consumers."""
 
     def __init__(
         self,
@@ -73,27 +71,32 @@ class Worker:
         backend_name: str,
         interval: float,
         *,
+        concurrency: int = 1,
         suppress_polling_instrumentation: bool = False,
     ) -> None:
-        """Initialize the worker with a unique ID, target backend, and polling interval."""
+        """Initialize the worker with a unique ID, target backend, polling interval, and concurrency."""
         self.worker_id = worker_id
         self.backend_name = backend_name
         self.interval = interval
+        self.concurrency = concurrency
         self._polling_context = suppress_instrumentation if suppress_polling_instrumentation else nullcontext
         self._tasks_run = 0
+        # Tasks claimed and not finished yet, whether queued or running.
+        self._busy = 0
+        self._closing = False
 
     @sync_to_async
-    def _claim_task(self, queue_names: Sequence[str]) -> DBTaskResult[Any, Any] | None:
+    def _claim_tasks(self, queue_names: Sequence[str], limit: int) -> list[DBTaskResult[Any, Any]]:
         # Command.handle() rejects the option when suppress_instrumentation is missing.
         with self._polling_context(), transaction.atomic():  # pyrefly: ignore[not-callable]
             tasks = DBTaskResult.objects.ready().filter(backend_name=self.backend_name)
             if queue_names != ["*"]:
                 tasks = tasks.filter(queue_name__in=queue_names)
 
-            task = tasks.select_for_update(skip_locked=True, no_key=True).first()
-            if task is not None:
+            claimed = list(tasks.select_for_update(skip_locked=True, no_key=True)[:limit])
+            for task in claimed:
                 task.claim(self.worker_id)
-            return task
+            return claimed
 
     async def run(
         self,
@@ -101,37 +104,127 @@ class Worker:
         *,
         batch: bool,
         stop_sign: asyncio.Event,
-        task_counter: Iterator[None],
+        max_tasks: int | None = None,
     ) -> None:
-        """Poll queues in a loop until stop_sign is set, dispatching each claimed task."""
+        """Run the consumers and feed them claimed tasks until stop_sign is set or max_tasks is reached."""
         logger.info(
-            "Worker started worker_id=%r queue_names=%r backend=%r interval=%r batch=%r",
+            "Worker started worker_id=%r queue_names=%r backend=%r concurrency=%r interval=%r batch=%r",
             self.worker_id,
             queue_names,
             self.backend_name,
+            self.concurrency,
             self.interval,
             batch,
         )
 
-        await asyncio.sleep(random.random())  # noqa: S311
+        queue: asyncio.Queue[DBTaskResult[Any, Any]] = asyncio.Queue(self.concurrency)
+        idle = asyncio.Event()
+        idle.set()
 
-        while not stop_sign.is_set():
-            async with ThreadSensitiveContext(), TaskGroup() as tg:
+        self._closing = False
+
+        async with TaskGroup() as tg:
+            consumers = [tg.create_task(self._consume(queue, idle)) for _ in range(self.concurrency)]
+            try:
                 try:
-                    task = await self._claim_task(queue_names)
-                    if task:
-                        await tg.create_task(self.run_task(task))
-                        next(task_counter)
+                    await self._provide(
+                        queue,
+                        idle,
+                        queue_names,
+                        batch=batch,
+                        stop_sign=stop_sign,
+                        max_tasks=max_tasks,
+                    )
+                finally:
+                    # Also when polling fails or the worker is cancelled, so that claimed tasks still finish.
+                    await self._drain(queue, consumers)
+            finally:
+                # A consumer running a task does not stop when cancelled: run_task() handles the cancellation.
+                self._closing = True
+                for consumer in consumers:
+                    consumer.cancel()
+
+        logger.info("Worker stopped worker_id=%r tasks_run=%r", self.worker_id, self._tasks_run)
+
+    async def _provide(  # noqa: PLR0913
+        self,
+        queue: asyncio.Queue[DBTaskResult[Any, Any]],
+        idle: asyncio.Event,
+        queue_names: Sequence[str],
+        *,
+        batch: bool,
+        stop_sign: asyncio.Event,
+        max_tasks: int | None,
+    ) -> None:
+        """Claim as many tasks as there are idle consumers, polling only while one is idle."""
+        claimed = 0
+
+        async with ThreadSensitiveContext():
+            while True:
+                # A claimed task is hidden from other workers, so it must start right away.
+                await idle.wait()
+                if stop_sign.is_set():
+                    break
+
+                limit = self.concurrency - self._busy
+                if max_tasks is not None:
+                    limit = min(limit, max_tasks - claimed)
+                    if limit <= 0:
+                        logger.info(
+                            "Max tasks reached, stopping worker_id=%r backend_name=%r max_tasks=%r",
+                            self.worker_id,
+                            self.backend_name,
+                            max_tasks,
+                        )
+                        break
+
+                try:
+                    tasks = await self._claim_tasks(queue_names, limit)
                 finally:
                     await sync_to_async(close_old_connections)()
 
-                if not task:
-                    if batch:
+                for task in tasks:
+                    self._busy += 1
+                    queue.put_nowait(task)
+                if self._busy >= self.concurrency:
+                    idle.clear()
+                claimed += len(tasks)
+
+                if len(tasks) < limit:
+                    if not batch:
+                        await asyncio.sleep(self.interval)
+                    elif self._busy == 0:
                         break
+                    else:
+                        # The running tasks may enqueue more: poll again when one of them finishes.
+                        idle.clear()
 
-                    await asyncio.sleep(self.interval)
+    @staticmethod
+    async def _drain(queue: asyncio.Queue[DBTaskResult[Any, Any]], consumers: Sequence[asyncio.Task[None]]) -> None:
+        """Wait for the claimed tasks to finish, unless there is no consumer left to run them."""
+        async with TaskGroup() as tg:
+            waited: list[asyncio.Task[Any]] = [
+                tg.create_task(queue.join()),
+                tg.create_task(asyncio.wait(consumers)),
+            ]
+            _, pending = await asyncio.wait(waited, return_when=asyncio.FIRST_COMPLETED)
+            for task in pending:
+                task.cancel()
 
-        logger.info("Worker stopped worker_id=%r tasks_run=%r", self.worker_id, self._tasks_run)
+    async def _consume(self, queue: asyncio.Queue[DBTaskResult[Any, Any]], idle: asyncio.Event) -> None:
+        """Run the queued tasks one at a time, until the worker closes."""
+        while not self._closing:
+            task = await queue.get()
+            try:
+                async with ThreadSensitiveContext(), TaskGroup() as tg:
+                    try:
+                        await tg.create_task(self.run_task(task))
+                    finally:
+                        await sync_to_async(close_old_connections)()
+            finally:
+                self._busy -= 1
+                idle.set()
+                queue.task_done()
 
     async def run_task(self, db_task_result: DBTaskResult[Any, Any]) -> None:
         """Execute the task, fire task signals, and record success or failure on the DBTaskResult."""
@@ -250,7 +343,7 @@ class Command(BaseCommand):
             nargs="?",
             default=None,
             type=int,
-            help="If provided, the maximum number of tasks each worker will execute before exiting.",
+            help="If provided, the maximum number of tasks the worker will execute before exiting.",
         )
         parser.add_argument(
             "--worker-id",
@@ -301,6 +394,10 @@ class Command(BaseCommand):
             )
             raise CommandError(msg)
 
+        if concurrency < 1:
+            msg = "--concurrency must be at least 1"
+            raise CommandError(msg)
+
         if reload and batch:
             logger.warning("Warning: --reload and --batch cannot be specified together. Disabling autoreload.")
             reload = False
@@ -344,7 +441,7 @@ class Command(BaseCommand):
         concurrency: int,
         suppress_polling_instrumentation: bool = False,
     ) -> None:
-        """Spawn concurrency Worker coroutines and wire SIGTERM/SIGINT for graceful shutdown."""
+        """Run a Worker with concurrency consumers and wire SIGTERM/SIGINT for graceful shutdown."""
         queue_names = queue_name.split(",")
         stop_sign = asyncio.Event()
 
@@ -374,30 +471,10 @@ class Command(BaseCommand):
             for signum in [signal.SIGTERM, signal.SIGINT]:
                 loop.add_signal_handler(signum, request_shutdown, signum)
 
-        def total_tasks() -> Iterator[None]:
-            for i in itertools.count(1):
-                if max_tasks is not None and i >= max_tasks and not stop_sign.is_set():
-                    logger.info(
-                        "Max tasks reached, stopping worker_id=%r backend_name=%r max_tasks=%r",
-                        worker_id,
-                        backend_name,
-                        max_tasks,
-                    )
-                    stop_sign.set()
-                yield
-
-        async with TaskGroup() as tg:
-            for i in range(concurrency):
-                tg.create_task(
-                    Worker(
-                        f"{worker_id}-{i:02}",
-                        backend_name,
-                        interval,
-                        suppress_polling_instrumentation=suppress_polling_instrumentation,
-                    ).run(
-                        queue_names,
-                        batch=batch,
-                        stop_sign=stop_sign,
-                        task_counter=total_tasks(),
-                    ),
-                )
+        await Worker(
+            worker_id,
+            backend_name,
+            interval,
+            concurrency=concurrency,
+            suppress_polling_instrumentation=suppress_polling_instrumentation,
+        ).run(queue_names, batch=batch, stop_sign=stop_sign, max_tasks=max_tasks)
