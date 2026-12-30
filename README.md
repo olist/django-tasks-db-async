@@ -86,10 +86,10 @@ python manage.py db_async_worker
 | `--interval` | `1` | Seconds to wait when the queue is empty before polling again. |
 | `--concurrency` | `10` | Maximum number of tasks running at the same time. |
 | `--batch` | `False` | Process all outstanding tasks and exit. |
-| `--max-tasks` | unlimited | Maximum number of tasks the worker will execute before stopping. |
+| `--max-tasks` | unlimited | Maximum number of tasks the worker will execute before stopping. With `--reload`, the process stays alive after that, watching for code changes. |
 | `--backend` | `default` | Backend alias to operate on (as configured in `TASKS`). |
 | `--worker-id` | auto | Worker identifier, must be unique across the pool. |
-| `--reload` / `--no-reload` | `DEBUG` | Restart the worker on code changes. Disabled when combined with `--batch`. Not recommended for production. |
+| `--reload` / `--no-reload` | `DEBUG` | Restart the worker on code changes. Disabled when combined with `--batch`. Not recommended for production: a restart or shutdown does not let running tasks finish cleanly: their result is not saved and they stay in the `RUNNING` state. |
 | `--suppress-polling-instrumentation` | `False` | Do not create telemetry for the queries that poll the queue and claim tasks. See [OpenTelemetry](#opentelemetry). |
 
 > [!NOTE]
