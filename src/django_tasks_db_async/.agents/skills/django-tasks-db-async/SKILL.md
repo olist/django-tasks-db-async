@@ -61,6 +61,8 @@ python manage.py db_async_worker --queue-name=default,emails --concurrency=4
 - `--max-tasks`: maximum number of tasks each worker executes before stopping.
 - `--reload` / `--no-reload`: restart on code changes. Defaults to `DEBUG`; do not use
   it in production.
+- `--suppress-polling-instrumentation`: create no telemetry for the queries that poll the
+  queue and claim tasks. Requires `django-tasks-db-async[instrumentation]`.
 
 SIGTERM and SIGINT stop polling and wait for running tasks to finish, so give the process
 a long enough termination grace period.
@@ -70,6 +72,10 @@ a long enough termination grace period.
 Each execution creates an OpenTelemetry `CONSUMER` span using the active
 `TracerProvider`; configure the SDK and exporter in the application. The worker also sends
 the `task_started` and `task_finished` signals.
+
+When the database driver is instrumented, each poll creates traces of its own, even with an
+empty queue. Use `--suppress-polling-instrumentation` to drop their spans and metrics; task
+executions, including their queries, are still traced.
 
 ## Troubleshooting
 

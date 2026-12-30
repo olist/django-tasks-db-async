@@ -11,12 +11,13 @@ import sys
 import threading
 from argparse import ArgumentParser, BooleanOptionalAction
 from collections.abc import Iterator, Sequence
+from contextlib import nullcontext
 from typing import TYPE_CHECKING, Any, cast
 
 from asgiref.sync import ThreadSensitiveContext, sync_to_async
 from django.conf import settings
 from django.core.exceptions import SuspiciousOperation
-from django.core.management.base import BaseCommand
+from django.core.management.base import BaseCommand, CommandError
 from django.db import close_old_connections, transaction
 from django.utils.autoreload import DJANGO_AUTORELOAD_ENV, run_with_reloader
 from django.utils.crypto import get_random_string
@@ -41,6 +42,11 @@ from opentelemetry.semconv._incubating.attributes.messaging_attributes import (
 
 from django_tasks_db_async._compat import Runner, TaskGroup, override
 
+try:
+    from opentelemetry.instrumentation.utils import suppress_instrumentation
+except ImportError:  # The "instrumentation" extra is not installed.
+    suppress_instrumentation = None  # type: ignore[assignment]
+
 if TYPE_CHECKING:
     from datetime import timedelta
 
@@ -61,16 +67,25 @@ def _get_duration(db_task_result: DBTaskResult[Any, Any]) -> float | None:
 class Worker:
     """Async worker that polls queues, claims tasks atomically, and executes them."""
 
-    def __init__(self, worker_id: str, backend_name: str, interval: float) -> None:
+    def __init__(
+        self,
+        worker_id: str,
+        backend_name: str,
+        interval: float,
+        *,
+        suppress_polling_instrumentation: bool = False,
+    ) -> None:
         """Initialize the worker with a unique ID, target backend, and polling interval."""
         self.worker_id = worker_id
         self.backend_name = backend_name
         self.interval = interval
+        self._polling_context = suppress_instrumentation if suppress_polling_instrumentation else nullcontext
         self._tasks_run = 0
 
     @sync_to_async
     def _claim_task(self, queue_names: Sequence[str]) -> DBTaskResult[Any, Any] | None:
-        with transaction.atomic():
+        # Command.handle() rejects the option when suppress_instrumentation is missing.
+        with self._polling_context(), transaction.atomic():  # pyrefly: ignore[not-callable]
             tasks = DBTaskResult.objects.ready().filter(backend_name=self.backend_name)
             if queue_names != ["*"]:
                 tasks = tasks.filter(queue_name__in=queue_names)
@@ -256,6 +271,11 @@ class Command(BaseCommand):
             default=settings.DEBUG,
             help="Reload the worker on code changes. Not recommended for production as tasks may not be stopped cleanly (default: DEBUG)",  # noqa: E501
         )
+        parser.add_argument(
+            "--suppress-polling-instrumentation",
+            action="store_true",
+            help="Do not create telemetry for the queries that poll the queue and claim tasks. Requires the 'instrumentation' extra.",  # noqa: E501
+        )
 
     # Deliberately narrows BaseCommand.handle(*args, **options) to the parsed options.
     @override
@@ -270,9 +290,17 @@ class Command(BaseCommand):
         worker_id: str,
         concurrency: int,
         reload: bool,
+        suppress_polling_instrumentation: bool,
         **_options: Any,
     ) -> None:
         """Freeze GC, create an event loop (with eager tasks on Python 3.12+), and delegate to ahandle."""
+        if suppress_polling_instrumentation and suppress_instrumentation is None:
+            msg = (
+                "--suppress-polling-instrumentation requires the 'instrumentation' extra: "
+                'pip install "django-tasks-db-async[instrumentation]"'
+            )
+            raise CommandError(msg)
+
         if reload and batch:
             logger.warning("Warning: --reload and --batch cannot be specified together. Disabling autoreload.")
             reload = False
@@ -293,6 +321,7 @@ class Command(BaseCommand):
                         max_tasks=max_tasks,
                         worker_id=worker_id,
                         concurrency=concurrency,
+                        suppress_polling_instrumentation=suppress_polling_instrumentation,
                     ),
                 )
 
@@ -313,6 +342,7 @@ class Command(BaseCommand):
         max_tasks: int | None,
         worker_id: str,
         concurrency: int,
+        suppress_polling_instrumentation: bool = False,
     ) -> None:
         """Spawn concurrency Worker coroutines and wire SIGTERM/SIGINT for graceful shutdown."""
         queue_names = queue_name.split(",")
@@ -363,6 +393,7 @@ class Command(BaseCommand):
                         f"{worker_id}-{i:02}",
                         backend_name,
                         interval,
+                        suppress_polling_instrumentation=suppress_polling_instrumentation,
                     ).run(
                         queue_names,
                         batch=batch,

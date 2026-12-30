@@ -6,12 +6,14 @@ from unittest import mock
 
 import pytest
 from asgiref.sync import async_to_sync
-from django.core.management import call_command
+from django.core.management import CommandError, call_command
+from django.db import connections
 from django.dispatch import Signal
 from django.test import override_settings
-from django_tasks_db.compat import TaskResultStatus, task_finished, task_started
+from django_tasks_db.compat import Task, TaskResultStatus, task_finished, task_started
 from django_tasks_db.models import DBTaskResult
 from opentelemetry import trace
+from opentelemetry.instrumentation.sqlite3 import SQLite3Instrumentor
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
@@ -52,6 +54,74 @@ class TestWorker:
             "django_tasks_db_async.management.commands.db_async_worker.close_old_connections",
         ) as mock_close:
             yield mock_close
+
+    @pytest.fixture
+    def instrumented_database(self, span_exporter: InMemorySpanExporter) -> Generator[None, Any]:
+        """Record the database queries in span_exporter, starting from a new connection."""
+        provider = TracerProvider()
+        provider.add_span_processor(SimpleSpanProcessor(span_exporter))
+        instrumentor = SQLite3Instrumentor()
+        connections.close_all()
+        instrumentor.instrument(tracer_provider=provider)
+        try:
+            yield
+        finally:
+            instrumentor.uninstrument()
+            connections.close_all()
+
+    # --- _claim_task ---
+
+    @pytest.mark.django_db(transaction=True)
+    @pytest.mark.usefixtures("instrumented_database")
+    def test_claim_task_creates_spans_by_default(self, span_exporter: InMemorySpanExporter) -> None:
+        """Test if polling an empty queue is still traced without the option."""
+        worker = Worker("w-00", "default", interval=0)
+        assert async_to_sync(worker._claim_task)(["*"]) is None  # noqa: SLF001
+        assert "SELECT" in [span.name for span in span_exporter.get_finished_spans()]
+
+    @pytest.mark.django_db(transaction=True)
+    @pytest.mark.usefixtures("instrumented_database")
+    def test_claim_task_empty_queue_creates_no_spans_when_suppressed(self, span_exporter: InMemorySpanExporter) -> None:
+        """Test if polling an empty queue creates no spans with the option."""
+        worker = Worker("w-00", "default", interval=0, suppress_polling_instrumentation=True)
+        assert async_to_sync(worker._claim_task)(["*"]) is None  # noqa: SLF001
+        assert not span_exporter.get_finished_spans()
+
+    # --- run ---
+
+    @pytest.mark.django_db(transaction=True)
+    @pytest.mark.usefixtures("instrumented_database")
+    @pytest.mark.parametrize(
+        ("enqueued_task", "status", "span_status"),
+        [
+            (_noop_task, TaskResultStatus.SUCCESSFUL, trace.StatusCode.UNSET),
+            (_failing_task, TaskResultStatus.FAILED, trace.StatusCode.ERROR),
+        ],
+    )
+    def test_run_traces_only_task_execution_when_polling_is_suppressed(
+        self,
+        span_exporter: InMemorySpanExporter,
+        enqueued_task: Task,
+        status: TaskResultStatus,
+        span_status: trace.StatusCode,
+    ) -> None:
+        """Test if run creates no spans for claiming a task, but still traces its execution."""
+        task_result = enqueued_task.enqueue()
+        span_exporter.clear()
+        worker = Worker("w-00", "default", interval=0, suppress_polling_instrumentation=True)
+        async_to_sync(worker.run)(
+            ["*"],
+            batch=True,
+            stop_sign=asyncio.Event(),
+            task_counter=itertools.repeat(None),
+        )
+        spans = span_exporter.get_finished_spans()
+        assert DBTaskResult.objects.get(id=task_result.id).status == status
+        [process_span] = [span for span in spans if span.parent is None]
+        assert process_span.name == "default process"
+        assert process_span.status.status_code == span_status
+        # The query that stores the result.
+        assert [span.name for span in spans if span.parent == process_span.context] == ["UPDATE"]
 
     def test_run_batch_mode_exits_immediately_when_no_tasks_available(
         self,
@@ -309,6 +379,28 @@ class TestCommand:
         db_task_result = DBTaskResult.objects.get(id=task_result.id)
         assert db_task_result.status == TaskResultStatus.SUCCESSFUL
         assert db_task_result.return_value == "ok"
+
+    @pytest.mark.parametrize(("args", "expected"), [([], False), (["--suppress-polling-instrumentation"], True)])
+    def test_handle_passes_suppress_polling_instrumentation_to_workers(
+        self,
+        args: list[str],
+        expected: bool,  # noqa: FBT001
+    ) -> None:
+        """Test if the option is disabled by default and reaches the workers when used."""
+        with mock.patch(
+            "django_tasks_db_async.management.commands.db_async_worker.Worker",
+            autospec=True,
+        ) as mock_worker:
+            call_command("db_async_worker", "--batch", "--no-reload", "--concurrency=1", *args)
+        mock_worker.assert_called_once_with(mock.ANY, "default", 1, suppress_polling_instrumentation=expected)
+
+    def test_handle_suppress_polling_instrumentation_without_extra_raises_error(self) -> None:
+        """Test if the option fails with a clear error when opentelemetry-instrumentation is missing."""
+        with (
+            mock.patch("django_tasks_db_async.management.commands.db_async_worker.suppress_instrumentation", None),
+            pytest.raises(CommandError, match=r"django-tasks-db-async\[instrumentation\]"),
+        ):
+            call_command("db_async_worker", "--batch", "--no-reload", "--suppress-polling-instrumentation")
 
     def test_ahandle_splits_comma_separated_queue_names(self) -> None:
         """Test if ahandle splits a comma-separated queue_name into individual queue names."""
