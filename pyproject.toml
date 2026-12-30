@@ -50,6 +50,10 @@ compat = [
   "django-tasks-db[compat] (>= 0.13)",
   "django-tasks",
 ]
+instrumentation = [
+  # Older versions of the database instrumentations ignore suppress_instrumentation.
+  "opentelemetry-instrumentation (>= 0.55b0)",
+]
 
 [dependency-groups]
 dev = [
@@ -57,6 +61,7 @@ dev = [
   "deptry",
   # Django 6.0+ requires Python 3.12, so older versions need the django-tasks backport.
   "django-tasks-db[compat] (>=0.13); python_version < '3.12'",
+  "opentelemetry-instrumentation-sqlite3",
   "opentelemetry-sdk",
   "pre-commit",
   "pytest",
@@ -68,6 +73,7 @@ types = [
   "django-stubs-ext (>=5.2)",
   "django-stubs (>=5.2)",
   "mypy",
+  "opentelemetry-instrumentation",
   "pyrefly (>=1.5.2)",
 ]
 

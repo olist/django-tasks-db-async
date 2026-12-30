@@ -39,6 +39,12 @@ On Django 5.2, which does not include `django.tasks`, install the `compat` extra
 pip install "django-tasks-db-async[compat]"
 ```
 
+To use `--suppress-polling-instrumentation`, install the `instrumentation` extra:
+
+```console
+pip install "django-tasks-db-async[instrumentation]"
+```
+
 ## Configuration
 
 Add both `django_tasks_db` and `django_tasks_db_async` to `INSTALLED_APPS`, then configure the `TASKS` setting to use `django_tasks_db.DatabaseBackend`:
@@ -84,6 +90,7 @@ python manage.py db_async_worker
 | `--backend` | `default` | Backend alias to operate on (as configured in `TASKS`). |
 | `--worker-id` | auto | Worker identifier, must be unique across the pool. |
 | `--reload` / `--no-reload` | `DEBUG` | Restart the worker on code changes. Disabled when combined with `--batch`. Not recommended for production. |
+| `--suppress-polling-instrumentation` | `False` | Do not create telemetry for the queries that poll the queue and claim tasks. See [OpenTelemetry](#opentelemetry). |
 
 > [!NOTE]
 > Each worker coroutine holds one database connection for the duration of its polling loop.
@@ -131,6 +138,20 @@ Each span includes the following attributes:
 | `messaging.operation.name` | fully qualified task function name |
 
 Failed tasks set the span status to `ERROR` and record the exception as a span event.
+
+### Suppressing the telemetry of queue polling
+
+When the database driver is instrumented (e.g. with `opentelemetry-instrumentation-psycopg`), every
+poll creates spans outside of any parent, so even an idle worker keeps creating traces. Use
+`--suppress-polling-instrumentation`, which requires the `instrumentation` extra, to avoid them:
+
+```console
+python manage.py db_async_worker --concurrency=5 --suppress-polling-instrumentation
+```
+
+The queries that poll the queue and claim tasks then create neither spans nor database client
+metrics. Errors in these queries are still raised, but without a span. The execution of each task,
+including the queries it runs, is still traced.
 
 ## License
 
