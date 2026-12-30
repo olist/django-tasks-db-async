@@ -1,0 +1,18 @@
+{
+    "version": "0.2.0",
+    "configurations": [
+        {
+            "name": "Python Debugger: db_async_worker",
+            "type": "debugpy",
+            "purpose": ["debug-test"],
+            "request": "launch",
+            "args": [
+                "db_async_worker",
+                "--no-reload"
+            ],
+            "django": true,
+            "program": "${workspaceFolder}/manage.py",
+            "justMyCode": true
+        }
+    ]
+}

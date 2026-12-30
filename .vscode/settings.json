@@ -11,5 +11,7 @@
         "tests"
     ],
     "python.testing.unittestEnabled": false,
-    "python.testing.pytestEnabled": true
+    "python.testing.pytestEnabled": true,
+    "ruff.importStrategy": "useBundled",
+    "python-envs.defaultEnvManager": "ms-python.python:system"
 }
