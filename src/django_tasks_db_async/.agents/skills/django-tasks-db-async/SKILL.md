@@ -61,6 +61,7 @@ python manage.py db_async_worker --queue-name=default,emails --concurrency=4
 - `--interval`: seconds between polls when the queue has fewer ready tasks than idle
   slots. A single coroutine polls for the whole process, so a new task can wait up to
   this long; lower it when tasks must start sooner. Must be 0 or greater.
+  Also the wait before trying again when the database is locked, including with `--batch`.
 - `--batch`: process outstanding tasks and exit, for cron jobs.
 - `--max-tasks`: maximum number of tasks the process executes before stopping. Must be
   greater than 0. With `--reload`, the process stays alive after that, watching for code

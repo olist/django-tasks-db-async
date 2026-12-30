@@ -84,7 +84,7 @@ python manage.py db_async_worker
 |---|---|---|
 | `--queue-name` | `default` | Queue(s) to process. Separate multiple with a comma. Use `*` to process all queues. |
 | `--exclude-queues` | none | Queue(s) to skip. Separate multiple with a comma. Can only be used with `--queue-name='*'`. |
-| `--interval` | `1` | Seconds to wait when the queue is empty before polling again. Must be 0 or greater. |
+| `--interval` | `1` | Seconds to wait before polling again when the queue is empty or the database is locked. Must be 0 or greater. |
 | `--concurrency` | `10` | Maximum number of tasks running at the same time. |
 | `--batch` | `False` | Process all outstanding tasks and exit. |
 | `--max-tasks` | unlimited | Maximum number of tasks the worker will execute before stopping. Must be greater than 0. With `--reload`, the process stays alive after that, watching for code changes. |
