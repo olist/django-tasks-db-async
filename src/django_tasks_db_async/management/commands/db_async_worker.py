@@ -100,12 +100,18 @@ class Worker:
         """Initialize the worker with a unique ID, target backend, polling interval, and concurrency."""
         self.worker_id = worker_id
         self.backend_name = backend_name
+        if concurrency < 1:
+            msg = f"concurrency must be at least 1, got {concurrency!r}"
+            raise ValueError(msg)
+
         self.interval = interval
         self.concurrency = concurrency
         self._polling_context = suppress_instrumentation if suppress_polling_instrumentation else nullcontext
         self._tasks_run = 0
         # Tasks claimed and not finished yet, whether queued or running.
         self._busy = 0
+        # Tasks that a consumer finished, whatever their result.
+        self._finished = 0
         self._closing = False
 
     @sync_to_async
@@ -200,24 +206,37 @@ class Worker:
                     )
                     break
 
-            async with releasing_connections():
-                tasks = await self._claim_tasks(queue_names, limit)
+            finished = self._finished
+            count = await self._hand_over(queue, idle, queue_names, limit)
+            claimed += count
 
-            for task in tasks:
-                self._busy += 1
-                queue.put_nowait(task)
-            if self._busy >= self.concurrency:
-                idle.clear()
-            claimed += len(tasks)
-
-            if len(tasks) < limit:
+            if count < limit:
                 if not batch:
                     await asyncio.sleep(self.interval)
-                elif self._busy == 0:
-                    break
-                else:
+                elif self._busy:
                     # The running tasks may enqueue more: poll again when one of them finishes.
                     idle.clear()
+                elif self._finished == finished:
+                    break
+                # Otherwise a task finished during the poll, which may have missed what it enqueued: poll again.
+
+    async def _hand_over(
+        self,
+        queue: asyncio.Queue[DBTaskResult[Any, Any]],
+        idle: asyncio.Event,
+        queue_names: Sequence[str],
+        limit: int,
+    ) -> int:
+        """Claim up to limit tasks and hand them over to the consumers, returning how many they are."""
+        async with releasing_connections():
+            tasks = await self._claim_tasks(queue_names, limit)
+
+        for task in tasks:
+            self._busy += 1
+            queue.put_nowait(task)
+        if self._busy >= self.concurrency:
+            idle.clear()
+        return len(tasks)
 
     @staticmethod
     async def _drain(queue: asyncio.Queue[DBTaskResult[Any, Any]], consumers: Sequence[asyncio.Task[None]]) -> None:
@@ -241,6 +260,7 @@ class Worker:
                     await tg.create_task(self.run_task(task))
             finally:
                 self._busy -= 1
+                self._finished += 1
                 idle.set()
                 queue.task_done()
 

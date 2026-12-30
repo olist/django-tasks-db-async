@@ -122,6 +122,13 @@ class TestWorker:
             instrumentor.uninstrument()
             connections.close_all()
 
+    # --- __init__ ---
+
+    def test_init_concurrency_below_one_raises_error(self) -> None:
+        """Test if a worker without consumers, which would never run a task, cannot be created."""
+        with pytest.raises(ValueError, match="concurrency must be at least 1"):
+            Worker("w-00", "default", interval=0, concurrency=0)
+
     # --- _claim_tasks ---
 
     @pytest.mark.django_db(transaction=True)
@@ -295,6 +302,44 @@ class TestWorker:
         with mock.patch.object(worker, "run_task", side_effect=enqueue_follow_up):
             async_to_sync(worker.run)(["*"], batch=True, stop_sign=asyncio.Event())
         assert DBTaskResult.objects.successful().count() == 2  # noqa: PLR2004
+
+    def test_run_batch_mode_polls_again_when_a_task_finishes_during_a_poll(self) -> None:
+        """Test if run in batch mode does not exit on a poll that a task, finishing meanwhile, made stale."""
+        concurrency = 2
+        for _ in range(concurrency):
+            _noop_task.enqueue()
+        worker = Worker("w-00", "default", interval=0, concurrency=concurrency)
+        claim_tasks = worker._claim_tasks  # noqa: SLF001
+        run_task = worker.run_task
+        polled = asyncio.Event()
+        claims = 0
+        runs = 0
+
+        async def finish_a_task_during_second_claim(queue_names: list[str], limit: int) -> list[DBTaskResult]:
+            nonlocal claims
+            claims += 1
+            claimed = await claim_tasks(queue_names, limit)
+            if claims == 2:  # noqa: PLR2004
+                polled.set()
+                while worker._busy:  # noqa: ASYNC110, SLF001
+                    await asyncio.sleep(0)
+            return claimed
+
+        async def enqueue_follow_up_after_poll(db_task_result: DBTaskResult) -> None:
+            nonlocal runs
+            runs += 1
+            if runs == 2:  # noqa: PLR2004
+                await polled.wait()
+                await sync_to_async(_noop_task.enqueue)()
+            await run_task(db_task_result)
+
+        with (
+            mock.patch.object(worker, "_claim_tasks", finish_a_task_during_second_claim),
+            mock.patch.object(worker, "run_task", side_effect=enqueue_follow_up_after_poll),
+        ):
+            async_to_sync(worker.run)(["*"], batch=True, stop_sign=asyncio.Event())
+        assert DBTaskResult.objects.successful().count() == concurrency + 1
+        assert not DBTaskResult.objects.ready().exists()
 
     def test_run_raises_after_running_tasks_finish_when_claiming_fails(self) -> None:
         """Test if run lets the claimed tasks finish, then raises, when polling the queue fails."""

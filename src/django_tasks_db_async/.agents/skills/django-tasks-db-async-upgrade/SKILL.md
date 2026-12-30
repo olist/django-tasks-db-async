@@ -59,6 +59,27 @@ DBTaskResult.objects.filter(worker_ids__contains=[f"{worker_id}-00"])
 DBTaskResult.objects.filter(worker_ids__contains=[worker_id])
 ```
 
+### `--concurrency` must be at least 1
+
+`--concurrency=0` used to start no worker, so the command exited without running any
+task. The command now fails with an error for any value lower than 1.
+
+Find the commands and calls that pass it:
+
+```console
+grep -rnE "concurrency[= ]+0\b" .
+```
+
+Remove a command that was disabled this way, or give it a real concurrency:
+
+```console
+# Before
+python manage.py db_async_worker --concurrency=0
+
+# After
+python manage.py db_async_worker --concurrency=1
+```
+
 ### A new task can wait up to `--interval` to start
 
 One coroutine now polls the queue for the whole process, instead of one per
