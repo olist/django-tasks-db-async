@@ -16,7 +16,7 @@ from typing import TYPE_CHECKING, Any, cast
 from asgiref.sync import ThreadSensitiveContext, sync_to_async
 from django.core.exceptions import SuspiciousOperation
 from django.core.management.base import CommandError
-from django.db import close_old_connections, connections, transaction
+from django.db import OperationalError, close_old_connections, connections, transaction
 from django.utils.autoreload import DJANGO_AUTORELOAD_ENV, run_with_reloader
 from django_tasks_db.compat import (
     TaskContext,
@@ -25,6 +25,7 @@ from django_tasks_db.compat import (
 )
 from django_tasks_db.management.commands.db_worker import Command as DBWorkerCommand
 from django_tasks_db.models import DBTaskResult
+from django_tasks_db.utils import exclusive_transaction, is_locked_database_exception
 from opentelemetry import trace
 from opentelemetry.semconv._incubating.attributes.messaging_attributes import (
     MESSAGING_CLIENT_ID,
@@ -118,18 +119,23 @@ class Worker:
 
     @sync_to_async
     def _claim_tasks(self, queue_names: Sequence[str], limit: int) -> list[DBTaskResult[Any, Any]]:
-        # Command.handle() rejects the option when suppress_instrumentation is missing.
-        with self._polling_context(), transaction.atomic():  # pyrefly: ignore[not-callable]
-            tasks = DBTaskResult.objects.ready().filter(backend_name=self.backend_name)
-            if "*" not in queue_names:
-                tasks = tasks.filter(queue_name__in=queue_names)
-            if self.excluded_queue_names:
-                tasks = tasks.exclude(queue_name__in=self.excluded_queue_names)
+        tasks = DBTaskResult.objects.ready().filter(backend_name=self.backend_name)
+        if "*" not in queue_names:
+            tasks = tasks.filter(queue_name__in=queue_names)
+        if self.excluded_queue_names:
+            tasks = tasks.exclude(queue_name__in=self.excluded_queue_names)
+        # Before reading tasks.db, which is only the database for writes after select_for_update().
+        tasks = tasks.select_for_update(skip_locked=True, no_key=True)
 
-            claimed = list(tasks.select_for_update(skip_locked=True, no_key=True)[:limit])
-            for task in claimed:
-                task.claim(self.worker_id)
-            return claimed
+        # Command.handle() rejects the option when suppress_instrumentation is missing.
+        with self._polling_context():  # pyrefly: ignore[not-callable]
+            # Opening the connection inside exclusive_transaction() would reset its transaction mode.
+            transaction.get_connection(tasks.db).ensure_connection()
+            with exclusive_transaction(tasks.db):
+                claimed = list(tasks[:limit])
+                for task in claimed:
+                    task.claim(self.worker_id)
+                return claimed
 
     async def run(
         self,
@@ -180,7 +186,7 @@ class Worker:
         logger.info("Worker stopped worker_id=%r tasks_run=%r", self.worker_id, self._tasks_run)
 
     @database_thread()
-    async def _provide(  # noqa: PLR0913
+    async def _provide(  # noqa: C901, PLR0913
         self,
         queue: asyncio.Queue[DBTaskResult[Any, Any]],
         idle: asyncio.Event,
@@ -215,7 +221,14 @@ class Worker:
                     break
 
             finished = self._finished
-            count = await self._hand_over(queue, idle, queue_names, limit)
+            try:
+                count = await self._hand_over(queue, idle, queue_names, limit)
+            except OperationalError as e:
+                if not is_locked_database_exception(e):
+                    raise
+                # Another process holds the lock, and should release it eventually. No task was claimed.
+                await asyncio.sleep(self.interval)
+                continue
             claimed += count
 
             if count < limit:

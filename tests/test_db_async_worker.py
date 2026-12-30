@@ -1,5 +1,6 @@
 import asyncio
 import inspect
+import sqlite3
 import threading
 from collections.abc import Callable, Generator
 from typing import Any
@@ -8,10 +9,11 @@ from unittest import mock
 import pytest
 from asgiref.sync import async_to_sync, sync_to_async
 from django.core.management import BaseCommand, CommandError, call_command
-from django.db import connections
+from django.db import OperationalError, connection, connections
 from django.db.backends.signals import connection_created
 from django.dispatch import Signal
 from django.test import override_settings
+from django.test.utils import CaptureQueriesContext
 from django_tasks_db.compat import Task, TaskResultStatus, task_finished, task_started
 from django_tasks_db.models import DBTaskResult
 from opentelemetry import trace
@@ -163,6 +165,28 @@ class TestWorker:
             assert claimed_task.status == TaskResultStatus.RUNNING
             assert claimed_task.worker_ids == ["w-00"]
         assert [str(ready_task.id) for ready_task in DBTaskResult.objects.ready()] == enqueued_ids[2:]
+
+    @pytest.mark.django_db(transaction=True)
+    def test_claim_tasks_uses_an_exclusive_transaction_on_sqlite(self) -> None:
+        """Test if _claim_tasks locks the database before reading, so that workers cannot block each other."""
+        _noop_task.enqueue()
+        worker = Worker("w-00", "default", interval=0)
+        with CaptureQueriesContext(connection) as queries:
+            # Without persistent connections, each poll opens a new one.
+            connection.close()
+            async_to_sync(worker._claim_tasks)(["*"], 1)  # noqa: SLF001
+        assert queries[0]["sql"] == "BEGIN EXCLUSIVE"
+
+    def test_claim_tasks_uses_the_database_for_writes(self) -> None:
+        """Test if _claim_tasks does not use the database that a router chooses for reads, such as a replica."""
+        task_result = _noop_task.enqueue()
+        worker = Worker("w-00", "default", interval=0)
+        router = mock.Mock(spec=["db_for_read", "db_for_write"])
+        router.db_for_read.return_value = "replica"
+        router.db_for_write.return_value = "default"
+        with override_settings(DATABASE_ROUTERS=[router]):
+            claimed = async_to_sync(worker._claim_tasks)(["*"], 1)  # noqa: SLF001
+        assert [str(claimed_task.id) for claimed_task in claimed] == [task_result.id]
 
     @pytest.mark.parametrize(
         ("queue_names", "excluded_queue_names", "expected"),
@@ -440,6 +464,15 @@ class TestWorker:
         ):
             async_to_sync(run)()
         assert DBTaskResult.objects.get(id=task_result.id).status == TaskResultStatus.SUCCESSFUL
+
+    def test_run_raises_when_claiming_fails_with_another_database_error(self) -> None:
+        """Test if run only ignores the errors of a locked database."""
+        worker = Worker("w-00", "default", interval=0)
+        with (
+            mock.patch.object(worker, "_claim_tasks", side_effect=OperationalError("no such table")),
+            pytest.RaisesGroup(pytest.RaisesExc(OperationalError, match="no such table")),
+        ):
+            async_to_sync(worker.run)(["*"], batch=True, stop_sign=asyncio.Event())
 
     @pytest.mark.parametrize("concurrency", [1, 4])
     def test_run_stops_processing_after_max_tasks_is_reached(self, concurrency: int) -> None:
@@ -780,6 +813,30 @@ class TestCommand:
         ) as mock_worker:
             call_command("db_async_worker", "--batch", "--no-reload", *args)
         assert mock_worker.call_args.kwargs["startup_delay"] is expected
+
+    @pytest.mark.django_db(transaction=True)
+    def test_handle_batch_waits_for_a_locked_database(self) -> None:
+        """Test if the command tries again after the interval, instead of failing or exiting, on a locked database."""
+        task_result = _noop_task.enqueue()
+        interval = 5.0
+        lock = sqlite3.connect(connection.settings_dict["NAME"])
+        lock.execute("BEGIN EXCLUSIVE")
+
+        async def release_lock(_delay: float) -> None:
+            lock.close()
+
+        try:
+            with (
+                mock.patch.dict(connections.settings["default"], {"OPTIONS": {"timeout": 0}}),
+                mock.patch("asyncio.sleep", side_effect=release_lock) as mock_sleep,
+            ):
+                call_command(
+                    "db_async_worker", "--batch", "--no-reload", "--no-startup-delay", f"--interval={interval}"
+                )
+        finally:
+            lock.close()
+        assert mock_sleep.await_args_list == [mock.call(interval)]
+        assert DBTaskResult.objects.get(id=task_result.id).status == TaskResultStatus.SUCCESSFUL
 
     def test_handle_exclude_queues_reaches_the_worker(self) -> None:
         """Test if the command splits the comma-separated queues to exclude and gives them to the worker."""

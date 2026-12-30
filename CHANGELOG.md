@@ -28,6 +28,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `db_async_worker` no longer crashes when the database is locked while it claims tasks, which
+  happened on SQLite when several workers competed for them. It now tries again after `--interval`, and
+  claims tasks in an exclusive transaction on SQLite, as `db_worker` does.
+- `db_async_worker` claims tasks in a transaction of the database that stores them, instead of
+  always the `default` one, so it works with a database router.
 - `--queue-name` processes all queues when `*` is one of several names, as `db_worker` does.
   It used to look for a queue named `*`.
 - `db_async_worker` reuses database connections between tasks when `CONN_MAX_AGE` allows it.
