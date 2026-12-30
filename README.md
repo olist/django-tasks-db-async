@@ -153,6 +153,12 @@ The queries that poll the queue and claim tasks then create neither spans nor da
 metrics. Errors in these queries are still raised, but without a span. The execution of each task,
 including the queries it runs, is still traced.
 
+> [!IMPORTANT]
+> The option requires `opentelemetry-instrumentation` 0.55b0 or newer. The `instrumentation` extra
+> enforces it, but if the package was installed another way, check its version: with 0.44b0 to
+> 0.54b1 the option is accepted without an error and has no effect, because the database
+> instrumentations of those versions ignore the suppression.
+
 ## License
 
 `django-tasks-db-async` is distributed under the terms of the [MIT](https://spdx.org/licenses/MIT.html) license.
