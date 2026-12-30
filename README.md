@@ -178,7 +178,7 @@ them up again. Run the `requeue_stuck_tasks` management command periodically, e.
 make them ready again:
 
 ```console
-python manage.py requeue_stuck_tasks --queue-name='*' --min-age-minutes=60
+python manage.py requeue_stuck_tasks --queue-name='*' --min-age-minutes=60 --max-attempts=3
 ```
 
 | Option | Default | Description |
@@ -186,13 +186,19 @@ python manage.py requeue_stuck_tasks --queue-name='*' --min-age-minutes=60
 | `--queue-name` | `default` | Queue(s) to process. Separate multiple with a comma. Use `*` to process all queues. |
 | `--min-age-minutes` | `30` | How long ago, in minutes, a running task must have started to be requeued. Must be 0 or greater. |
 | `--backend` | `default` | Backend alias to operate on (as configured in `TASKS`). Must be a database backend. |
-| `--dry-run` | `False` | Show how many tasks would be requeued, without changing them. |
+| `--max-attempts` | unlimited | Mark a stuck task as failed, instead of requeuing it, when workers have already claimed it this many times. Must be greater than 0. |
+| `--dry-run` | `False` | Show how many tasks would be requeued or marked as failed, without changing them. |
 
 > [!WARNING]
 > The command only knows when a task started, not whether its worker is still alive. A task that
 > takes longer than `--min-age-minutes` is requeued while it runs, and then runs twice. Set the
 > option higher than the duration of your longest task, and make tasks idempotent: a killed worker may
-> have already executed part of them. There is no limit to how many times a task is requeued.
+> have already executed part of them.
+
+Set `--max-attempts` when you schedule the command. Without it, a task that kills its worker, e.g. by
+running out of memory, is requeued forever, and each time interrupts the other tasks of the worker
+that claims it. The command does not send the `task_finished` signal for the tasks that it marks as
+failed.
 
 ## OpenTelemetry
 

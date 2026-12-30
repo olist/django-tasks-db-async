@@ -23,6 +23,7 @@ def _noop_task() -> str:
 def _create_task(
     *,
     minutes: int = 31,
+    attempts: int = 1,
     status: str = TaskResultStatus.RUNNING,
     queue_name: str = "default",
     backend: str = "default",
@@ -30,7 +31,8 @@ def _create_task(
     """Create a task that a worker claimed some minutes ago."""
     task_result = _noop_task.using(queue_name=queue_name, backend=backend).enqueue()
     db_task_result = DBTaskResult.objects.get(id=task_result.id)
-    db_task_result.claim("worker")
+    for _ in range(attempts):
+        db_task_result.claim("worker")
     db_task_result.status = status
     db_task_result.started_at = timezone.now() - timedelta(minutes=minutes)
     db_task_result.save()
@@ -112,6 +114,51 @@ class TestCommand:
         assert _requeue(*args) == "Requeued 1 task(s)"
         assert DBTaskResult.objects.ready().get().backend_name == expected
 
+    def test_handle_max_attempts_fails_exhausted_tasks(self) -> None:
+        """Test if the tasks claimed as many times as the option, or more, fail, and the others are requeued."""
+        tasks = {attempts: _create_task(attempts=attempts) for attempts in (1, 2, 3)}
+        assert _requeue("--max-attempts=2") == "Marked 2 task(s) as failed\nRequeued 1 task(s)"
+        assert DBTaskResult.objects.ready().get() == tasks[1]
+        for attempts in (2, 3):
+            failed = DBTaskResult.objects.failed().get(id=tasks[attempts].id)
+            assert failed.finished_at is not None
+            assert failed.started_at is not None
+            [error] = failed.task_result.errors
+            assert error.exception_class is RuntimeError
+            assert "2 or more attempts" in error.traceback
+
+    def test_handle_max_attempts_ignores_tasks_that_are_not_stuck(self) -> None:
+        """Test if a task that started recently or finished is left alone, however many attempts it had."""
+        tasks = [_create_task(minutes=29, attempts=2), _create_task(status=TaskResultStatus.SUCCESSFUL, attempts=2)]
+        assert _requeue("--max-attempts=1") == "Marked 0 task(s) as failed\nRequeued 0 task(s)"
+        for db_task_result in tasks:
+            status = db_task_result.status
+            db_task_result.refresh_from_db()
+            assert db_task_result.status == status
+
+    def test_handle_without_max_attempts_always_requeues(self) -> None:
+        """Test if the number of attempts is unlimited by default."""
+        _create_task(attempts=20)
+        assert _requeue() == "Requeued 1 task(s)"
+
+    def test_handle_max_attempts_dry_run_only_counts_tasks(self) -> None:
+        """Test if --dry-run reports the exhausted and the requeued tasks apart, without changing them."""
+        for attempts in (1, 2, 3):
+            _create_task(attempts=attempts)
+        assert _requeue("--max-attempts=2", "--dry-run") == "Would mark 2 task(s) as failed\nWould requeue 1 task(s)"
+        assert DBTaskResult.objects.running().count() == 3  # noqa: PLR2004
+
+    def test_handle_dry_run_counts_on_the_write_database(self) -> None:
+        """Test if --dry-run does not count the tasks on a read replica, which may be outdated."""
+
+        class ReplicaRouter:
+            def db_for_read(self, _model: object, **_hints: object) -> str:
+                return "replica"
+
+        _create_task()
+        with override_settings(DATABASE_ROUTERS=[ReplicaRouter()]):
+            assert _requeue("--dry-run") == "Would requeue 1 task(s)"
+
     def test_handle_dry_run_only_counts_tasks(self) -> None:
         """Test if --dry-run reports the stuck tasks without changing them."""
         stuck = _create_task()
@@ -126,6 +173,7 @@ class TestCommand:
             ("--backend=dummy", "argument --backend: Backend 'dummy' is not a database backend"),
             ("--min-age-minutes=-1", "argument --min-age-minutes: Must be zero or greater"),
             ("--min-age-minutes=abc", "argument --min-age-minutes: invalid"),
+            ("--max-attempts=0", "argument --max-attempts: Must be greater than zero"),
         ],
     )
     def test_handle_rejects_invalid_options(self, arg: str, message: str) -> None:
