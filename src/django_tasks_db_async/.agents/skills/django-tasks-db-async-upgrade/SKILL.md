@@ -11,7 +11,7 @@ For each release between the installed version and the target one, apply the sec
 below. Search the whole project, including deployment files (Dockerfiles, Procfiles,
 Kubernetes manifests, Helm charts, systemd units, CI workflows), not only Python code.
 
-## Unreleased
+## 0.1.0
 
 ### `--max-tasks` counts the tasks of the whole process
 
@@ -146,11 +146,14 @@ A repeated `SIGTERM` or `SIGINT` used to be ignored, and the worker waited for t
 to finish. The second signal now cancels them and records them as failed, and a third one kills
 the process.
 
+`SIGQUIT` used to kill the worker immediately. It now stops it as `SIGTERM` does, waiting for the
+running tasks. To kill it without waiting, send `SIGKILL`.
+
 Find what stops the worker, such as deployment scripts, process managers and container
 settings, and check whether it can send more than one signal:
 
 ```console
-grep -rnE "SIGTERM|SIGINT|kill |killall|pkill|stopsignal|grace_?period" -i .
+grep -rnE "SIGTERM|SIGINT|SIGQUIT|kill |killall|pkill|stopsignal|grace_?period" -i .
 ```
 
 Send a single signal, and give the tasks enough time to finish:

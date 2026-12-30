@@ -7,11 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.0] - 2026-12-30
+
 ### Added
 
 - `requeue_stuck_tasks` command, which makes the tasks that have been in the `RUNNING` state for
   too long, such as the ones of a worker that was killed, ready to run again. With
   `--max-attempts`, it marks the ones that were already claimed that many times as failed.
+- Python 3.15 support (with Django 6.1).
+- `--exclude-queues` option to `db_async_worker`, mirroring the same option in `db_worker`:
+  the queues to skip when `--queue-name` is `*`.
+- `--no-startup-delay` flag to `db_async_worker`, mirroring the same option in `db_worker`.
+- `--suppress-polling-instrumentation` flag to `db_async_worker`, which suppresses the
+  OpenTelemetry instrumentation of the queries that poll the queue and claim tasks. Requires
+  the new `instrumentation` extra (`opentelemetry-instrumentation` 0.55b0 or newer).
+- A `django-tasks-db-async` Agent Skill, following the
+  [Library Skills](https://library-skills.io/) project, bundled with the package.
 
 ### Changed
 
@@ -23,9 +34,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `messaging.client.id` span attribute no longer end in a `-NN` suffix.
 - `--max-tasks` is now the total number of tasks the process executes. It used to stop the
   process when any of its `--concurrency` coroutines reached the limit, so more tasks ran.
-- `db_async_worker` waits up to 1 second, at random, before the first poll, as `db_worker`
-  does, so that workers started together do not poll at the same time. Use
-  `--no-startup-delay` to start right away.
+- The random delay of up to 1 second before the first poll now happens once per process, and can
+  be skipped with `--no-startup-delay`.
 - A second `SIGTERM` or `SIGINT` cancels the running tasks, which are recorded as failed, and
   `db_async_worker` exits with an error. It used to be ignored. A third one kills the process.
 - `SIGQUIT` stops `db_async_worker` as `SIGTERM` does, instead of killing it.
@@ -53,18 +63,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   connections when it stops.
 - `db_async_worker` no longer crashes on startup on Python 3.10 and 3.11, where
   `asyncio.Runner` and/or `asyncio.eager_task_factory` are unavailable.
-
-### Added
-
-- Python 3.15 support (with Django 6.1).
-- `--exclude-queues` option to `db_async_worker`, mirroring the same option in `db_worker`:
-  the queues to skip when `--queue-name` is `*`.
-- `--no-startup-delay` flag to `db_async_worker`, mirroring the same option in `db_worker`.
-- `--suppress-polling-instrumentation` flag to `db_async_worker`, which suppresses the
-  OpenTelemetry instrumentation of the queries that poll the queue and claim tasks. Requires
-  the new `instrumentation` extra (`opentelemetry-instrumentation` 0.55b0 or newer).
-- A `django-tasks-db-async` Agent Skill, following the
-  [Library Skills](https://library-skills.io/) project, bundled with the package.
 
 ## [0.0.2] - 2026-09-21
 
@@ -116,6 +114,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Extracted the Django task compatibility layer into a dedicated `_compat` module.
 - Improved linting and project metadata declarations.
 
-[Unreleased]: https://github.com/olist/django-tasks-db-async/compare/v0.0.2...HEAD
+[Unreleased]: https://github.com/olist/django-tasks-db-async/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/olist/django-tasks-db-async/compare/v0.0.2...v0.1.0
 [0.0.2]: https://github.com/olist/django-tasks-db-async/compare/v0.0.1...v0.0.2
 [0.0.1]: https://github.com/olist/django-tasks-db-async/releases/tag/v0.0.1
