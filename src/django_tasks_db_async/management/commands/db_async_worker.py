@@ -4,6 +4,7 @@ import asyncio
 import gc
 import logging
 import os
+import random
 import signal
 import sys
 import threading
@@ -96,6 +97,7 @@ class Worker:
         *,
         concurrency: int = 1,
         excluded_queue_names: Sequence[str] = (),
+        startup_delay: bool = False,
         suppress_polling_instrumentation: bool = False,
     ) -> None:
         """Initialize the worker with a unique ID, target backend, polling interval, and concurrency."""
@@ -108,6 +110,7 @@ class Worker:
         self.interval = interval
         self.concurrency = concurrency
         self.excluded_queue_names = excluded_queue_names
+        self.startup_delay = startup_delay
         self._polling_context = suppress_instrumentation if suppress_polling_instrumentation else nullcontext
         self._tasks_run = 0
         # Tasks claimed and not finished yet, whether queued or running.
@@ -191,6 +194,10 @@ class Worker:
         max_tasks: int | None,
     ) -> None:
         """Claim as many tasks as there are idle consumers, polling only while one is idle."""
+        if self.startup_delay and self.interval:
+            # Workers that start together should not poll the database at the same time.
+            await asyncio.sleep(random.random())  # noqa: S311
+
         claimed = 0
         while True:
             # A claimed task is hidden from other workers, so it must start right away.
@@ -388,6 +395,12 @@ class Command(BaseCommand):
             help="The backend to operate on (default: %(default)r)",
         )
         parser.add_argument(
+            "--no-startup-delay",
+            action="store_false",
+            dest="startup_delay",
+            help="Don't add a small delay at startup.",
+        )
+        parser.add_argument(
             "--max-tasks",
             nargs="?",
             default=None,
@@ -429,6 +442,7 @@ class Command(BaseCommand):
         interval: float,
         batch: bool,
         backend_name: str,
+        startup_delay: bool,
         max_tasks: int | None,
         worker_id: str,
         concurrency: int,
@@ -470,6 +484,7 @@ class Command(BaseCommand):
                         interval=interval,
                         batch=batch,
                         backend_name=backend_name,
+                        startup_delay=startup_delay,
                         max_tasks=max_tasks,
                         worker_id=worker_id,
                         concurrency=concurrency,
@@ -495,6 +510,7 @@ class Command(BaseCommand):
         worker_id: str,
         concurrency: int,
         exclude_queues: str | None = None,
+        startup_delay: bool = False,
         suppress_polling_instrumentation: bool = False,
     ) -> None:
         """Run a Worker with concurrency consumers and wire SIGTERM/SIGINT for graceful shutdown."""
@@ -535,5 +551,6 @@ class Command(BaseCommand):
             interval,
             concurrency=concurrency,
             excluded_queue_names=excluded_queue_names,
+            startup_delay=startup_delay,
             suppress_polling_instrumentation=suppress_polling_instrumentation,
         ).run(queue_names, batch=batch, stop_sign=stop_sign, max_tasks=max_tasks)
