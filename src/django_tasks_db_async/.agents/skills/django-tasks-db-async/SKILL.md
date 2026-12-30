@@ -96,6 +96,9 @@ executions, including their queries, are still traced.
 
 ## Troubleshooting
 
+- The worker logs nothing, or only failures: configure the `django_tasks_db_async` logger in
+  `LOGGING`, with the `INFO` level and a handler. The command does not configure logging, and
+  ignores `--verbosity`.
 - Tasks stay ready: check that `--queue-name` and `--backend` match the enqueued task.
 - Import error mentioning the `compat` extra: Django is older than 6.0 and the extra is
   not installed.

@@ -150,6 +150,26 @@ With `--reload`, the worker stops at the first signal, without waiting.
 
 The worker dispatches the standard `task_started` and `task_finished` Django signals around each task execution, compatible with both `django.tasks` (Django 6.0+) and the standalone `django-tasks` package.
 
+### Logging
+
+The worker logs its startup and shutdown, and the start and end of each task, to the
+`django_tasks_db_async` logger. Unlike `db_worker`, it does not configure logging itself, and
+`--verbosity` does not change what it logs. Most of these messages have the `INFO` level, which
+Python does not show by default, so configure the logger in the settings of your project:
+
+```python
+LOGGING = {
+    "version": 1,
+    "disable_existing_loggers": False,
+    "handlers": {
+        "console": {"class": "logging.StreamHandler"},
+    },
+    "loggers": {
+        "django_tasks_db_async": {"handlers": ["console"], "level": "INFO"},
+    },
+}
+```
+
 ## OpenTelemetry
 
 The worker records a span for each task execution using the [OpenTelemetry messaging semantic conventions](https://opentelemetry.io/docs/specs/semconv/messaging/). No additional configuration is required — the worker picks up whatever `TracerProvider` is active in the process.
