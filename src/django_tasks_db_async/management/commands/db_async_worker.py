@@ -9,7 +9,7 @@ import signal
 import sys
 import threading
 from argparse import ArgumentParser
-from collections.abc import AsyncGenerator, Coroutine, Generator, Sequence
+from collections.abc import AsyncGenerator, Coroutine, Generator, Iterable, Sequence
 from contextlib import asynccontextmanager, contextmanager, nullcontext
 from typing import TYPE_CHECKING, Any, cast
 
@@ -84,13 +84,18 @@ async def database_thread() -> AsyncGenerator[None, None]:
             await sync_to_async(connections.close_all)()
 
 
+def cancel_all(tasks: Iterable[asyncio.Task[Any]]) -> None:
+    """Request the cancellation of all the asyncio tasks, without waiting for them to stop."""
+    for task in tasks:
+        task.cancel()
+
+
 async def wait_first(*coroutines: Coroutine[Any, Any, Any]) -> None:
     """Wait until one of the coroutines finishes, and cancel the others."""
     async with TaskGroup() as tg:
         waited = [tg.create_task(coroutine) for coroutine in coroutines]
         _, pending = await asyncio.wait(waited, return_when=asyncio.FIRST_COMPLETED)
-        for task in pending:
-            task.cancel()
+        cancel_all(pending)
 
 
 class Worker:
@@ -131,8 +136,7 @@ class Worker:
     def cancel_running_tasks(self) -> None:
         """Cancel the tasks that are running, and the ones already claimed, which are then recorded as failed."""
         self._cancelled = True
-        for running in self._running:
-            running.cancel()
+        cancel_all(self._running)
 
     @contextmanager
     def _cancellable(self) -> Generator[None, None, None]:
@@ -213,8 +217,7 @@ class Worker:
             finally:
                 # A consumer running a task does not stop when cancelled: run_task() handles the cancellation.
                 self._closing = True
-                for consumer in consumers:
-                    consumer.cancel()
+                cancel_all(consumers)
 
         logger.info("Worker stopped worker_id=%r tasks_run=%r", self.worker_id, self._tasks_run)
 
