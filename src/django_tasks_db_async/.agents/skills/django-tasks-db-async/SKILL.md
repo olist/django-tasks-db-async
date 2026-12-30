@@ -60,15 +60,18 @@ python manage.py db_async_worker --queue-name=default,emails --concurrency=4
   the database's connection limit.
 - `--interval`: seconds between polls when the queue has fewer ready tasks than idle
   slots. A single coroutine polls for the whole process, so a new task can wait up to
-  this long; lower it when tasks must start sooner.
+  this long; lower it when tasks must start sooner. Must be 0 or greater.
 - `--batch`: process outstanding tasks and exit, for cron jobs.
-- `--max-tasks`: maximum number of tasks the process executes before stopping. With
-  `--reload`, the process stays alive after that, watching for code changes.
+- `--max-tasks`: maximum number of tasks the process executes before stopping. Must be
+  greater than 0. With `--reload`, the process stays alive after that, watching for code
+  changes.
 - `--no-startup-delay`: skip the random delay of up to 1 second before the first poll, which
   keeps workers that start together from polling at the same time. Also skipped when
   `--interval` is 0.
 - `--worker-id`: recorded in the `worker_ids` of every task the process claims. Must be
-  unique across the worker pool; generated when omitted.
+  unique across the worker pool, with up to 64 characters; generated when omitted.
+- `--backend`: alias of the backend in `TASKS`, `default` when omitted. Must be a database
+  backend.
 - `--reload` / `--no-reload`: restart on code changes. Defaults to `DEBUG`; do not use
   it in production, because a restart or shutdown does not let running tasks finish cleanly:
   their result is not saved and they stay in the `RUNNING` state.

@@ -101,6 +101,34 @@ python manage.py db_async_worker --concurrency=0
 python manage.py db_async_worker --concurrency=1
 ```
 
+### Invalid options are rejected on startup
+
+The command used to accept these values, and now fails with an error:
+
+- `--backend` with an alias that is not in `TASKS`, or whose backend is not a
+  `django_tasks_db.DatabaseBackend`. The worker used to run without finding any task. This
+  includes the default alias, so a project whose database backend is not named `default`
+  must pass `--backend`.
+- `--interval` that is negative, infinite or not a number.
+- `--max-tasks` lower than 1.
+- `--worker-id` that is empty or longer than 64 characters.
+
+Find the commands that use these options, and check their values and the backends in `TASKS`:
+
+```console
+grep -rnE "db_async_worker|--(backend|interval|max-tasks|worker-id)" .
+```
+
+Rewrite the invalid values:
+
+```console
+# Before
+python manage.py db_async_worker --interval=-1
+
+# After
+python manage.py db_async_worker --interval=0
+```
+
 ### A new task can wait up to `--interval` to start
 
 One coroutine now polls the queue for the whole process, instead of one per

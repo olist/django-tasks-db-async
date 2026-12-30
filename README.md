@@ -84,13 +84,13 @@ python manage.py db_async_worker
 |---|---|---|
 | `--queue-name` | `default` | Queue(s) to process. Separate multiple with a comma. Use `*` to process all queues. |
 | `--exclude-queues` | none | Queue(s) to skip. Separate multiple with a comma. Can only be used with `--queue-name='*'`. |
-| `--interval` | `1` | Seconds to wait when the queue is empty before polling again. |
+| `--interval` | `1` | Seconds to wait when the queue is empty before polling again. Must be 0 or greater. |
 | `--concurrency` | `10` | Maximum number of tasks running at the same time. |
 | `--batch` | `False` | Process all outstanding tasks and exit. |
-| `--max-tasks` | unlimited | Maximum number of tasks the worker will execute before stopping. With `--reload`, the process stays alive after that, watching for code changes. |
-| `--backend` | `default` | Backend alias to operate on (as configured in `TASKS`). |
+| `--max-tasks` | unlimited | Maximum number of tasks the worker will execute before stopping. Must be greater than 0. With `--reload`, the process stays alive after that, watching for code changes. |
+| `--backend` | `default` | Backend alias to operate on (as configured in `TASKS`). Must be a database backend. |
 | `--no-startup-delay` | `False` | Do not wait up to 1 second, at random, before the first poll. The delay keeps workers that start together from polling at the same time, and is also skipped when `--interval` is 0. |
-| `--worker-id` | auto | Worker identifier, must be unique across the pool. |
+| `--worker-id` | auto | Worker identifier, must be unique across the pool. Up to 64 characters. |
 | `--reload` / `--no-reload` | `DEBUG` | Restart the worker on code changes. Disabled when combined with `--batch`. Not recommended for production: a restart or shutdown does not let running tasks finish cleanly: their result is not saved and they stay in the `RUNNING` state. |
 | `--suppress-polling-instrumentation` | `False` | Do not create telemetry for the queries that poll the queue and claim tasks. See [OpenTelemetry](#opentelemetry). |
 

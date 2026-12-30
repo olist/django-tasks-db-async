@@ -20,6 +20,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `db_async_worker` waits up to 1 second, at random, before the first poll, as `db_worker`
   does, so that workers started together do not poll at the same time. Use
   `--no-startup-delay` to start right away.
+- `db_async_worker` rejects invalid options on startup, as `db_worker` does: a `--backend`
+  that is not configured or is not a database backend, a negative or non-finite `--interval`,
+  a `--max-tasks` lower than 1, and a `--worker-id` that is empty or longer than 64 characters.
 - `db_async_worker` rejects a `--concurrency` lower than 1, instead of running no task.
   `Worker` raises `ValueError` for it.
 
