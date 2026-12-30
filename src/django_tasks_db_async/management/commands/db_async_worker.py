@@ -8,15 +8,15 @@ import signal
 import sys
 import threading
 from argparse import ArgumentParser, BooleanOptionalAction
-from collections.abc import Sequence
-from contextlib import nullcontext
+from collections.abc import AsyncGenerator, Sequence
+from contextlib import asynccontextmanager, nullcontext
 from typing import TYPE_CHECKING, Any, cast
 
 from asgiref.sync import ThreadSensitiveContext, sync_to_async
 from django.conf import settings
 from django.core.exceptions import SuspiciousOperation
 from django.core.management.base import BaseCommand, CommandError
-from django.db import close_old_connections, transaction
+from django.db import close_old_connections, connections, transaction
 from django.utils.autoreload import DJANGO_AUTORELOAD_ENV, run_with_reloader
 from django.utils.crypto import get_random_string
 from django_tasks_db.compat import (
@@ -60,6 +60,29 @@ def _get_duration(db_task_result: DBTaskResult[Any, Any]) -> float | None:
         return None
     duration: timedelta = db_task_result.finished_at - db_task_result.started_at
     return duration.total_seconds()
+
+
+@asynccontextmanager
+async def releasing_connections() -> AsyncGenerator[None, None]:
+    """Drop expired or broken connections before and after the block, as Django does around a request."""
+    await sync_to_async(close_old_connections)()
+    try:
+        yield
+    finally:
+        await sync_to_async(close_old_connections)()
+
+
+@asynccontextmanager
+async def database_thread() -> AsyncGenerator[None, None]:
+    """Run the sync code of the block in a thread of its own, closing the connections of the thread at the end.
+
+    Connections belong to a thread, so keeping the thread lets CONN_MAX_AGE reuse them.
+    """
+    async with ThreadSensitiveContext():
+        try:
+            yield
+        finally:
+            await sync_to_async(connections.close_all)()
 
 
 class Worker:
@@ -146,6 +169,7 @@ class Worker:
 
         logger.info("Worker stopped worker_id=%r tasks_run=%r", self.worker_id, self._tasks_run)
 
+    @database_thread()
     async def _provide(  # noqa: PLR0913
         self,
         queue: asyncio.Queue[DBTaskResult[Any, Any]],
@@ -158,46 +182,42 @@ class Worker:
     ) -> None:
         """Claim as many tasks as there are idle consumers, polling only while one is idle."""
         claimed = 0
+        while True:
+            # A claimed task is hidden from other workers, so it must start right away.
+            await idle.wait()
+            if stop_sign.is_set():
+                break
 
-        async with ThreadSensitiveContext():
-            while True:
-                # A claimed task is hidden from other workers, so it must start right away.
-                await idle.wait()
-                if stop_sign.is_set():
+            limit = self.concurrency - self._busy
+            if max_tasks is not None:
+                limit = min(limit, max_tasks - claimed)
+                if limit <= 0:
+                    logger.info(
+                        "Max tasks reached, stopping worker_id=%r backend_name=%r max_tasks=%r",
+                        self.worker_id,
+                        self.backend_name,
+                        max_tasks,
+                    )
                     break
 
-                limit = self.concurrency - self._busy
-                if max_tasks is not None:
-                    limit = min(limit, max_tasks - claimed)
-                    if limit <= 0:
-                        logger.info(
-                            "Max tasks reached, stopping worker_id=%r backend_name=%r max_tasks=%r",
-                            self.worker_id,
-                            self.backend_name,
-                            max_tasks,
-                        )
-                        break
+            async with releasing_connections():
+                tasks = await self._claim_tasks(queue_names, limit)
 
-                try:
-                    tasks = await self._claim_tasks(queue_names, limit)
-                finally:
-                    await sync_to_async(close_old_connections)()
+            for task in tasks:
+                self._busy += 1
+                queue.put_nowait(task)
+            if self._busy >= self.concurrency:
+                idle.clear()
+            claimed += len(tasks)
 
-                for task in tasks:
-                    self._busy += 1
-                    queue.put_nowait(task)
-                if self._busy >= self.concurrency:
+            if len(tasks) < limit:
+                if not batch:
+                    await asyncio.sleep(self.interval)
+                elif self._busy == 0:
+                    break
+                else:
+                    # The running tasks may enqueue more: poll again when one of them finishes.
                     idle.clear()
-                claimed += len(tasks)
-
-                if len(tasks) < limit:
-                    if not batch:
-                        await asyncio.sleep(self.interval)
-                    elif self._busy == 0:
-                        break
-                    else:
-                        # The running tasks may enqueue more: poll again when one of them finishes.
-                        idle.clear()
 
     @staticmethod
     async def _drain(queue: asyncio.Queue[DBTaskResult[Any, Any]], consumers: Sequence[asyncio.Task[None]]) -> None:
@@ -211,16 +231,14 @@ class Worker:
             for task in pending:
                 task.cancel()
 
+    @database_thread()
     async def _consume(self, queue: asyncio.Queue[DBTaskResult[Any, Any]], idle: asyncio.Event) -> None:
         """Run the queued tasks one at a time, until the worker closes."""
         while not self._closing:
             task = await queue.get()
             try:
-                async with ThreadSensitiveContext(), TaskGroup() as tg:
-                    try:
-                        await tg.create_task(self.run_task(task))
-                    finally:
-                        await sync_to_async(close_old_connections)()
+                async with releasing_connections(), TaskGroup() as tg:
+                    await tg.create_task(self.run_task(task))
             finally:
                 self._busy -= 1
                 idle.set()
