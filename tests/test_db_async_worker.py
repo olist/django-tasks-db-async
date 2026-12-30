@@ -1,5 +1,6 @@
 import asyncio
 import inspect
+import signal
 import sqlite3
 import threading
 from collections.abc import Callable, Generator
@@ -42,6 +43,17 @@ def _noop_task() -> str:
 async def _failing_task() -> None:
     msg = "task error"
     raise ValueError(msg)
+
+
+@task()
+async def _signalling_task(signum: int, times: int) -> str:
+    """Send a signal to the process, and keep running for a while if it was sent more than once."""
+    for _ in range(times):
+        signal.raise_signal(signum)
+        await asyncio.sleep(0.01)
+    if times > 1:
+        await asyncio.sleep(5)
+    return "ok"
 
 
 class TestReleasingConnections:
@@ -496,6 +508,17 @@ class TestWorker:
         ):
             async_to_sync(worker.run)(["*"], batch=True, stop_sign=asyncio.Event())
 
+    def test_run_does_not_wait_for_the_interval_when_stop_sign_is_set(self) -> None:
+        """Test if an idle worker stops right away, instead of when it would poll again."""
+        worker = Worker("w-00", "default", interval=60)
+
+        async def run() -> None:
+            stop_sign = asyncio.Event()
+            asyncio.get_running_loop().call_later(0.05, stop_sign.set)
+            await asyncio.wait_for(worker.run(["*"], batch=False, stop_sign=stop_sign), timeout=5)
+
+        async_to_sync(run)()
+
     @pytest.mark.parametrize("concurrency", [1, 4])
     def test_run_stops_processing_after_max_tasks_is_reached(self, concurrency: int) -> None:
         """Test if run stops claiming tasks once the max_tasks limit is reached, whatever the concurrency."""
@@ -581,8 +604,8 @@ class TestWorker:
 
         yield collect
 
-        for signal, receiver in connected:
-            signal.disconnect(receiver)
+        for connected_signal, receiver in connected:
+            connected_signal.disconnect(receiver)
 
     @pytest.fixture
     def span_exporter(self) -> Generator[InMemorySpanExporter, Any]:
@@ -664,8 +687,67 @@ class TestWorker:
         assert not started
         assert not finished
 
+    @pytest.mark.parametrize("enqueued_task", [_noop_task, _failing_task])
+    def test_run_task_cancelled_before_it_starts_marks_as_failed(
+        self,
+        enqueued_task: Task,
+        signal_collector: Callable[[Signal], list],
+    ) -> None:
+        """Test if a task claimed during a forced shutdown is recorded as failed, without running."""
+        finished = signal_collector(task_finished)
+        worker = Worker("w-00", "default", interval=0)
+        db_task_result = DBTaskResult.objects.get(id=enqueued_task.enqueue().id)
+        db_task_result.claim(worker.worker_id)
+        worker.cancel_running_tasks()
+        async_to_sync(worker.run_task)(db_task_result)
+        db_task_result.refresh_from_db()
+        assert db_task_result.status == TaskResultStatus.FAILED
+        assert db_task_result.exception_class_path.endswith("CancelledError")
+        assert [kwargs["task_result"].status for kwargs in finished] == [TaskResultStatus.FAILED]
+
+    @pytest.mark.parametrize(
+        ("enqueued_task", "method", "status", "exception"),
+        [
+            (_noop_task, "set_successful", TaskResultStatus.SUCCESSFUL, ""),
+            (_failing_task, "set_failed", TaskResultStatus.FAILED, "builtins.ValueError"),
+        ],
+    )
+    def test_run_task_cancelled_while_recording_keeps_the_result(
+        self,
+        enqueued_task: Task,
+        method: str,
+        status: TaskResultStatus,
+        exception: str,
+        signal_collector: Callable[[Signal], list],
+    ) -> None:
+        """Test if cancelling a task that already finished neither changes its result nor skips the signal."""
+        finished = signal_collector(task_finished)
+        worker = Worker("w-00", "default", interval=0)
+        db_task_result = DBTaskResult.objects.get(id=enqueued_task.enqueue().id)
+        db_task_result.claim(worker.worker_id)
+        record = getattr(db_task_result, method)
+
+        def cancel_and_record(value: object) -> None:
+            worker.cancel_running_tasks()
+            record(value)
+
+        with mock.patch.object(db_task_result, method, cancel_and_record):
+            async_to_sync(worker.run_task)(db_task_result)
+        db_task_result.refresh_from_db()
+        assert db_task_result.status == status
+        assert db_task_result.exception_class_path == exception
+        assert [kwargs["task_result"].status for kwargs in finished] == [status]
+
 
 class TestCommand:
+    @pytest.fixture
+    def restore_signals(self) -> Generator[None, Any]:
+        """Restore the signal handlers, which the command replaces."""
+        handlers = {signum: signal.getsignal(signum) for signum in (signal.SIGTERM, signal.SIGINT, signal.SIGQUIT)}
+        yield
+        for signum, handler in handlers.items():
+            signal.signal(signum, handler)
+
     def test_add_arguments_registers_only_options_that_handle_uses(self) -> None:
         """Test if handle names every option, as one that db_worker adds would otherwise be accepted and ignored."""
 
@@ -873,6 +955,39 @@ class TestCommand:
         """Test if the command rejects excluding queues when it does not process all of them."""
         with pytest.raises(CommandError, match="--exclude-queues can only be used with --queue-name"):
             call_command("db_async_worker", "--batch", "--queue-name=default", "--exclude-queues=emails")
+
+    @pytest.mark.django_db(transaction=True)
+    @pytest.mark.usefixtures("restore_signals")
+    @pytest.mark.parametrize("signum", [signal.SIGTERM, signal.SIGINT, signal.SIGQUIT])
+    def test_handle_first_signal_waits_for_running_tasks(self, signum: signal.Signals) -> None:
+        """Test if the command stops after a signal, once the running task finishes."""
+        task_result = _signalling_task.enqueue(signum.value, 1)
+        call_command("db_async_worker", "--no-reload", "--no-startup-delay", "--concurrency=1", "--interval=60")
+        assert DBTaskResult.objects.get(id=task_result.id).status == TaskResultStatus.SUCCESSFUL
+
+    @pytest.mark.django_db(transaction=True)
+    @pytest.mark.usefixtures("restore_signals")
+    @pytest.mark.parametrize("signum", [signal.SIGTERM, signal.SIGINT, signal.SIGQUIT])
+    def test_handle_second_signal_cancels_running_tasks(self, signum: signal.Signals) -> None:
+        """Test if a repeated signal records the running task as failed, and the command exits with an error."""
+        finished = []
+
+        def on_finished(task_result: DBTaskResult, **_kwargs: object) -> None:
+            finished.append(task_result.status)
+
+        task_result = _signalling_task.enqueue(signum.value, 2)
+        task_finished.connect(on_finished)
+        try:
+            with pytest.raises(CommandError, match="forced to stop"):
+                call_command("db_async_worker", "--no-reload", "--no-startup-delay", "--concurrency=1", "--interval=60")
+        finally:
+            task_finished.disconnect(on_finished)
+        db_task_result = DBTaskResult.objects.get(id=task_result.id)
+        assert db_task_result.status == TaskResultStatus.FAILED
+        assert db_task_result.exception_class_path.endswith("CancelledError")
+        assert finished == [TaskResultStatus.FAILED]
+        # The next signal kills the process, as sync code cannot be cancelled.
+        assert signal.getsignal(signum) is signal.SIG_DFL
 
     def test_ahandle_splits_comma_separated_queue_names(self) -> None:
         """Test if ahandle splits a comma-separated queue_name into individual queue names."""
