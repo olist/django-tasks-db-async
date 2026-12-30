@@ -17,7 +17,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Python 3.15 support (with Django 6.1).
 - `--suppress-polling-instrumentation` flag to `db_async_worker`, which suppresses the
   OpenTelemetry instrumentation of the queries that poll the queue and claim tasks. Requires
-  the new `instrumentation` extra.
+  the new `instrumentation` extra (`opentelemetry-instrumentation` 0.55b0 or newer).
 - A `django-tasks-db-async` Agent Skill, following the
   [Library Skills](https://library-skills.io/) project, bundled with the package.
 

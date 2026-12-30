@@ -82,4 +82,7 @@ executions, including their queries, are still traced.
 - Tasks stay ready: check that `--queue-name` and `--backend` match the enqueued task.
 - Import error mentioning the `compat` extra: Django is older than 6.0 and the extra is
   not installed.
+- Polling is still traced with `--suppress-polling-instrumentation`: check that
+  `opentelemetry-instrumentation` is 0.55b0 or newer. Older versions ignore the option
+  without an error; installing the `instrumentation` extra enforces the minimum.
 - Too many database connections: lower `--concurrency`.
