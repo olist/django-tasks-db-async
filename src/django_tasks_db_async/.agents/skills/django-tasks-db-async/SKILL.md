@@ -54,11 +54,16 @@ python manage.py db_async_worker --queue-name=default,emails --concurrency=4
 ```
 
 - `--queue-name`: comma-separated queues, or `'*'` for all. Defaults to `default` only.
-- `--concurrency`: worker coroutines, 10 by default. Each can hold a database
-  connection, so size it to the database's connection limit.
-- `--interval`: seconds between polls when the queue is empty.
+- `--concurrency`: maximum number of tasks running at the same time, 10 by default. Each
+  running task can hold a database connection, and polling uses one more, so size it to
+  the database's connection limit.
+- `--interval`: seconds between polls when the queue has fewer ready tasks than idle
+  slots. A single coroutine polls for the whole process, so a new task can wait up to
+  this long; lower it when tasks must start sooner.
 - `--batch`: process outstanding tasks and exit, for cron jobs.
-- `--max-tasks`: maximum number of tasks each worker executes before stopping.
+- `--max-tasks`: maximum number of tasks the process executes before stopping.
+- `--worker-id`: recorded in the `worker_ids` of every task the process claims. Must be
+  unique across the worker pool; generated when omitted.
 - `--reload` / `--no-reload`: restart on code changes. Defaults to `DEBUG`; do not use
   it in production.
 - `--suppress-polling-instrumentation`: create no telemetry for the queries that poll the

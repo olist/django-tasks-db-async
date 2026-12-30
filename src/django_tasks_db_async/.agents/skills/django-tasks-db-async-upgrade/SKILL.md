@@ -1,0 +1,78 @@
+---
+name: django-tasks-db-async-upgrade
+description: Official django-tasks-db-async upgrade guidance. Use when upgrading django-tasks-db-async in a Django project, to find and rewrite the commands, settings, and code that a new release affects.
+---
+
+# Upgrading django-tasks-db-async
+
+Official skill for upgrading `django-tasks-db-async` in a project that already uses it.
+
+For each release between the installed version and the target one, apply the section
+below. Search the whole project, including deployment files (Dockerfiles, Procfiles,
+Kubernetes manifests, Helm charts, systemd units, CI workflows), not only Python code.
+
+## Unreleased
+
+### `--max-tasks` counts the tasks of the whole process
+
+`--max-tasks` used to stop the process when any of its `--concurrency` coroutines had
+executed that many tasks, so the process executed up to `max-tasks × concurrency` tasks.
+It is now the total number of tasks the process executes.
+
+Find the commands that use it:
+
+```console
+grep -rnE "db_async_worker.*--max-tasks|max_tasks" .
+```
+
+To keep the process running about as long as before, multiply the value by the
+concurrency (10 when `--concurrency` is not given):
+
+```console
+# Before
+python manage.py db_async_worker --concurrency=4 --max-tasks=100
+
+# After
+python manage.py db_async_worker --concurrency=4 --max-tasks=400
+```
+
+### Tasks are claimed with the worker id, without a suffix
+
+The worker used to claim each task with `<worker-id>-NN`, where `NN` was the number of
+the coroutine that ran it. It now claims every task with the `--worker-id` itself. The
+value shows up in `DBTaskResult.worker_ids` and in the `messaging.client.id` span
+attribute.
+
+Find code, queries, and dashboards that expect the suffix:
+
+```console
+grep -rnE "worker_ids|messaging\.client\.id" .
+```
+
+Match the worker id exactly, instead of as a prefix:
+
+```python
+# Before
+DBTaskResult.objects.filter(worker_ids__contains=[f"{worker_id}-00"])
+
+# After
+DBTaskResult.objects.filter(worker_ids__contains=[worker_id])
+```
+
+### A new task can wait up to `--interval` to start
+
+One coroutine now polls the queue for the whole process, instead of one per
+`--concurrency` slot polling at different moments. An idle worker therefore notices a new
+task up to `--interval` seconds later (1 by default), where it used to take about
+`interval / concurrency`.
+
+Nothing breaks. If tasks must start sooner, lower the interval; each poll is a single
+query, whatever the concurrency:
+
+```console
+# Before
+python manage.py db_async_worker --concurrency=10
+
+# After
+python manage.py db_async_worker --concurrency=10 --interval=0.2
+```

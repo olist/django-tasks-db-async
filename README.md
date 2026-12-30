@@ -84,19 +84,27 @@ python manage.py db_async_worker
 |---|---|---|
 | `--queue-name` | `default` | Queue(s) to process. Separate multiple with a comma. Use `*` to process all queues. |
 | `--interval` | `1` | Seconds to wait when the queue is empty before polling again. |
-| `--concurrency` | `10` | Number of concurrent worker coroutines. |
+| `--concurrency` | `10` | Maximum number of tasks running at the same time. |
 | `--batch` | `False` | Process all outstanding tasks and exit. |
-| `--max-tasks` | unlimited | Maximum number of tasks each worker will execute before stopping. |
+| `--max-tasks` | unlimited | Maximum number of tasks the worker will execute before stopping. |
 | `--backend` | `default` | Backend alias to operate on (as configured in `TASKS`). |
 | `--worker-id` | auto | Worker identifier, must be unique across the pool. |
 | `--reload` / `--no-reload` | `DEBUG` | Restart the worker on code changes. Disabled when combined with `--batch`. Not recommended for production. |
 | `--suppress-polling-instrumentation` | `False` | Do not create telemetry for the queries that poll the queue and claim tasks. See [OpenTelemetry](#opentelemetry). |
 
 > [!NOTE]
-> Each worker coroutine holds one database connection for the duration of its polling loop.
-> A `--concurrency` of 10 (the default) can therefore open up to 10 simultaneous connections.
+> Each running task can hold one database connection, and polling the queue uses one more.
+> A `--concurrency` of 10 (the default) can therefore open up to 11 simultaneous connections.
 > Make sure your database connection pool (or `CONN_MAX_AGE`) is sized accordingly, and consider
 > lowering `--concurrency` if your database has a low connection limit.
+
+### How tasks are claimed
+
+A single coroutine polls the queue, however high `--concurrency` is, and claims in one
+transaction as many tasks as there are idle slots. It only polls while a slot is idle, so a
+claimed task always starts right away and no task waits in a worker that is busy while another
+one is free. When the queue has fewer ready tasks than idle slots, the next poll happens after
+`--interval`; lower it if new tasks must start sooner.
 
 ### Examples
 
