@@ -51,17 +51,21 @@ def _send_task_finished(tasks: "DBTaskResultQuerySet", task_id: "UUID") -> None:
 
 
 def fail_tasks(tasks: "DBTaskResultQuerySet", max_attempts: int) -> int:
-    """Mark the tasks as failed and send task_finished for each one, returning how many they are."""
+    """Mark the running tasks as failed and send task_finished for each one, returning how many they are."""
     failed = 0
     for task_id in list(tasks.values_list("pk", flat=True)):
-        # One at a time and with the same filters, to only send the signal of the tasks changed here: another
+        # One at a time and only if still running, to only send the signal of the tasks changed here: another
         # process may have finished or requeued the task in the meantime.
-        updated = tasks.filter(pk=task_id).update(
-            status=TaskResultStatus.FAILED,
-            finished_at=timezone.now(),
-            return_value=None,
-            exception_class_path="builtins.RuntimeError",
-            traceback=f"RuntimeError: The task was still running after {max_attempts} or more attempts\n",
+        updated = (
+            tasks.running()
+            .filter(pk=task_id)
+            .update(
+                status=TaskResultStatus.FAILED,
+                finished_at=timezone.now(),
+                return_value=None,
+                exception_class_path="builtins.RuntimeError",
+                traceback=f"RuntimeError: The task was still running after {max_attempts} or more attempts\n",
+            )
         )
         if updated:
             failed += 1
