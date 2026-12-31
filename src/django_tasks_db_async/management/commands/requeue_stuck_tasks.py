@@ -20,8 +20,6 @@ from django_tasks_db.models import DBTaskResult
 from django_tasks_db_async._compat import override
 
 if TYPE_CHECKING:
-    from uuid import UUID
-
     from django_tasks_db.models import DBTaskResultQuerySet
 
 logger = logging.getLogger(__name__)
@@ -36,10 +34,9 @@ def valid_min_age_minutes(val: str) -> int:
     return num
 
 
-def _send_task_finished(tasks: "DBTaskResultQuerySet", task_id: "UUID") -> None:
+def _send_task_finished(db_task_result: DBTaskResult[Any, Any]) -> None:
     """Send the signal of a task marked as failed, logging what goes wrong so that the other tasks go on."""
     try:
-        db_task_result = tasks.get(pk=task_id)
         # Django logs the errors of the receivers, but raises when one that fails has no __qualname__.
         task_finished.send_robust(
             type(db_task_result.task.get_backend()),
@@ -47,29 +44,28 @@ def _send_task_finished(tasks: "DBTaskResultQuerySet", task_id: "UUID") -> None:
         )
     except Exception:
         # The function or the queue of the task may no longer exist.
-        logger.exception("Could not send task_finished task_id=%r", task_id)
+        logger.exception("Could not send task_finished task_id=%r", db_task_result.id)
 
 
 def fail_tasks(tasks: "DBTaskResultQuerySet", max_attempts: int) -> int:
     """Mark the running tasks as failed and send task_finished for each one, returning how many they are."""
     failed = 0
-    for task_id in list(tasks.values_list("pk", flat=True)):
+    for db_task_result in tasks:
+        failure = {
+            "status": TaskResultStatus.FAILED,
+            "finished_at": timezone.now(),
+            "return_value": None,
+            "exception_class_path": "builtins.RuntimeError",
+            "traceback": f"RuntimeError: The task was still running after {max_attempts} or more attempts\n",
+        }
         # One at a time and only if still running, to only send the signal of the tasks changed here: another
         # process may have finished or requeued the task in the meantime.
-        updated = (
-            tasks.running()
-            .filter(pk=task_id)
-            .update(
-                status=TaskResultStatus.FAILED,
-                finished_at=timezone.now(),
-                return_value=None,
-                exception_class_path="builtins.RuntimeError",
-                traceback=f"RuntimeError: The task was still running after {max_attempts} or more attempts\n",
-            )
-        )
-        if updated:
+        if tasks.running().filter(pk=db_task_result.pk).update(**failure):
             failed += 1
-            _send_task_finished(DBTaskResult.objects.using(tasks.db), task_id)
+            # The signal needs the values just saved, without another query to read them.
+            for field, value in failure.items():
+                setattr(db_task_result, field, value)
+            _send_task_finished(db_task_result)
     return failed
 
 
