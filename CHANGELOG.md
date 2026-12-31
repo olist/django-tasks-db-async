@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- The tasks that `requeue_stuck_tasks --max-attempts` marks as failed have the new
+  `django_tasks_db_async.exceptions.MaxAttemptsExceededError` as their exception, instead of
+  `RuntimeError`, which it inherits from, so they can be told apart from other failures.
+
 ### Fixed
 
 - `requeue_stuck_tasks` sends the `task_finished` signal for each task that `--max-attempts` marks
