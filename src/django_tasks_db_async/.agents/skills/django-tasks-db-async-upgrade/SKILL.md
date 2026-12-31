@@ -11,7 +11,7 @@ For each release between the installed version and the target one, apply the sec
 below. Search the whole project, including deployment files (Dockerfiles, Procfiles,
 Kubernetes manifests, Helm charts, systemd units, CI workflows), not only Python code.
 
-## Unreleased
+## 0.2.0
 
 ### Tasks out of attempts fail with `MaxAttemptsExceededError`
 
