@@ -204,6 +204,11 @@ process, so the receivers have to be connected there too, as the ones connected 
 are. An error in a receiver is logged and does not stop the command. The signal is not sent for a task
 whose function or queue no longer exists.
 
+If the worker of a task marked as failed is still alive, it records the result of the task when it
+ends, over the failure, and sends `task_finished` again, possibly with another status. Keep
+`--min-age-minutes` higher than the duration of your longest task to avoid it, and make the receivers
+tolerate a second signal for the same task.
+
 ## OpenTelemetry
 
 The worker records a span for each task execution using the [OpenTelemetry messaging semantic conventions](https://opentelemetry.io/docs/specs/semconv/messaging/). No additional configuration is required — the worker picks up whatever `TracerProvider` is active in the process.
