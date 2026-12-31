@@ -17,15 +17,18 @@ Kubernetes manifests, Helm charts, systemd units, CI workflows), not only Python
 
 `requeue_stuck_tasks --max-attempts` used to record `builtins.RuntimeError` in the tasks it marks as
 failed. It now records `django_tasks_db_async.exceptions.MaxAttemptsExceededError`, a subclass of
-`RuntimeError`, so `issubclass()` checks keep working. The tasks that already failed keep the old one.
+`RuntimeError`, so `issubclass()` checks keep working. The traceback starts with the new name too,
+instead of `RuntimeError: `, followed by the same message. The tasks that already failed keep the old
+ones.
 
-Find code, queries, dashboards, and alerts that compare the name of the exception:
+Find code, queries, dashboards, and alerts that compare the name of the exception or the traceback:
 
 ```console
-grep -rnE "exception_class|builtins\.RuntimeError" .
+grep -rnE "exception_class|builtins\.RuntimeError|RuntimeError: The task|traceback__" .
 ```
 
-Compare the new name, along with the old one while there are tasks that failed before the upgrade:
+Compare the new name, instead of the traceback, along with the old one while there are tasks that
+failed before the upgrade:
 
 ```python
 # Before
@@ -40,8 +43,10 @@ DBTaskResult.objects.filter(
 )
 ```
 
-Upgrade the processes that read `task_result.errors[].exception_class` before the command, or together
-with it: the older version does not have the new exception, and raises `ImportError` when reading it.
+Reading `task_result.errors[].exception_class` imports the exception, and raises `ImportError` where it
+does not exist. Upgrade the processes that read it before the command, or together with it, and install
+this package in the ones that only have `django-tasks-db`. Uninstalling or downgrading the package has
+the same effect on the tasks that already failed; `exception_class_path` can always be read.
 
 ## 0.1.0
 
