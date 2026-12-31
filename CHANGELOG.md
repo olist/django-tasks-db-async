@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `django.tasks.stuck` metric, which counts the tasks that `requeue_stuck_tasks` requeues or marks as
+  failed, by task, queue, backend and outcome.
+
 ### Changed
 
 - The tasks that `requeue_stuck_tasks --max-attempts` marks as failed have the new

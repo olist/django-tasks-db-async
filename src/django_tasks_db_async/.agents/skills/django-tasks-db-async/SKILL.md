@@ -119,6 +119,13 @@ Each execution creates an OpenTelemetry `CONSUMER` span using the active
 `TracerProvider`; configure the SDK and exporter in the application. The worker also sends
 the `task_started` and `task_finished` signals.
 
+`requeue_stuck_tasks` counts the tasks it changes in the `django.tasks.stuck` metric, by
+`django.tasks.task.name`, `messaging.destination.name` (the queue), `django.tasks.backend` and
+`django.tasks.stuck.outcome` (`requeued` or `failed`). Use it to alert on workers that are being
+killed. It needs a `MeterProvider` in the process of the command, not only in the worker. Each run
+exports its own count, starting from zero: sum the points instead of using `rate()` or `increase()`,
+or export with delta temporality if the backend supports it.
+
 When the database driver is instrumented, each poll creates traces of its own, even with an
 empty queue. Use `--suppress-polling-instrumentation` to drop their spans and metrics; task
 executions, including their queries, are still traced.

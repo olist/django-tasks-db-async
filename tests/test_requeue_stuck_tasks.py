@@ -4,14 +4,18 @@ from datetime import timedelta
 from functools import partial
 from io import StringIO
 from typing import Any
+from unittest import mock
 
 import pytest
 from django.core.management import CommandError, call_command
+from django.db import connection
 from django.test import override_settings
 from django.utils import timezone
 from django_tasks_db.backend import DatabaseBackend
 from django_tasks_db.compat import BaseTaskResult, TaskResultStatus, task_finished
 from django_tasks_db.models import DBTaskResult
+from opentelemetry.sdk.metrics import MeterProvider
+from opentelemetry.sdk.metrics.export import InMemoryMetricReader
 
 from django_tasks_db_async._compat import task
 from django_tasks_db_async.exceptions import MaxAttemptsExceededError
@@ -75,6 +79,90 @@ class TestCommand:
             },
         ):
             yield
+
+    @pytest.fixture
+    def stuck_metric(self) -> Generator[Callable[[], dict[tuple[str, ...], int]], Any]:
+        """Return a function that gives the count of the metric by task, queue, backend and outcome."""
+        reader = InMemoryMetricReader()
+        counter = MeterProvider(metric_readers=[reader]).get_meter("test").create_counter("django.tasks.stuck")
+
+        def collect() -> dict[tuple[str, ...], int]:
+            data = reader.get_metrics_data()
+            if data is None:
+                return {}
+            return {
+                (
+                    point.attributes["django.tasks.task.name"].rpartition(".")[2],
+                    point.attributes["messaging.destination.name"],
+                    point.attributes["django.tasks.backend"],
+                    point.attributes["django.tasks.stuck.outcome"],
+                ): point.value
+                for resource in data.resource_metrics
+                for scope in resource.scope_metrics
+                for metric in scope.metrics
+                for point in metric.data.data_points
+            }
+
+        with mock.patch("django_tasks_db_async.management.commands.requeue_stuck_tasks.stuck_tasks", counter):
+            yield collect
+
+    def test_handle_counts_stuck_tasks_by_task_queue_and_outcome(
+        self, stuck_metric: Callable[[], dict[tuple[str, ...], int]]
+    ) -> None:
+        """Test if the metric counts each task once, with its function, its queue and what was done with it."""
+        for _ in range(2):
+            _create_task()
+            _create_task(attempts=3)
+        _create_task(queue_name="emails")
+        DBTaskResult.objects.filter(id=_create_task().id).update(task_path="tests.tasks._other_task")
+        _create_task(minutes=1)
+        assert _requeue("--queue-name=*", "--max-attempts=3") == "Marked 2 task(s) as failed\nRequeued 4 task(s)"
+        assert stuck_metric() == {
+            ("_noop_task", "default", "default", "requeued"): 2,
+            ("_noop_task", "emails", "default", "requeued"): 1,
+            ("_other_task", "default", "default", "requeued"): 1,
+            ("_noop_task", "default", "default", "failed"): 2,
+        }
+
+    @pytest.mark.parametrize("args", [[], ["--dry-run"]])
+    def test_handle_counts_nothing_when_no_task_changes(
+        self, args: list[str], stuck_metric: Callable[[], dict[tuple[str, ...], int]]
+    ) -> None:
+        """Test if the metric has no value without stuck tasks nor with --dry-run."""
+        _create_task(minutes=31 if args else 1)
+        _requeue(*args)
+        assert stuck_metric() == {}
+
+    def test_handle_counts_stuck_tasks_of_the_backend(
+        self, stuck_metric: Callable[[], dict[tuple[str, ...], int]]
+    ) -> None:
+        """Test if the metric tells the backend of the tasks, whatever was done with them."""
+        for attempts in (1, 2):
+            _create_task(backend="second", attempts=attempts)
+        _requeue("--backend=second", "--max-attempts=2")
+        assert stuck_metric() == {
+            ("_noop_task", "default", "second", "requeued"): 1,
+            ("_noop_task", "default", "second", "failed"): 1,
+        }
+
+    def test_handle_does_not_count_task_that_finishes_meanwhile(
+        self, stuck_metric: Callable[[], dict[tuple[str, ...], int]]
+    ) -> None:
+        """Test if the tasks that finish after the command finds them keep their result and are not counted."""
+        requeued = _create_task()
+        finishing = [_create_task(), _create_task(queue_name="emails")]
+
+        def finish_before_update(execute: Callable[..., Any], sql: str, *args: Any) -> Any:  # noqa: ANN401
+            if sql.startswith("UPDATE"):
+                while finishing:
+                    finishing.pop().set_successful("ok")
+            return execute(sql, *args)
+
+        with connection.execute_wrapper(finish_before_update):
+            assert _requeue("--queue-name=*") == "Requeued 1 task(s)"
+        assert DBTaskResult.objects.ready().get() == requeued
+        assert DBTaskResult.objects.successful().count() == 2  # noqa: PLR2004
+        assert stuck_metric() == {("_noop_task", "default", "default", "requeued"): 1}
 
     def test_handle_requeues_stuck_task(self) -> None:
         """Test if a stuck task becomes ready, keeping the workers that claimed it, and can run again."""
