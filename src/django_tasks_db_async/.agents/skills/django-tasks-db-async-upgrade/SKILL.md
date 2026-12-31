@@ -11,6 +11,38 @@ For each release between the installed version and the target one, apply the sec
 below. Search the whole project, including deployment files (Dockerfiles, Procfiles,
 Kubernetes manifests, Helm charts, systemd units, CI workflows), not only Python code.
 
+## Unreleased
+
+### Tasks out of attempts fail with `MaxAttemptsExceededError`
+
+`requeue_stuck_tasks --max-attempts` used to record `builtins.RuntimeError` in the tasks it marks as
+failed. It now records `django_tasks_db_async.exceptions.MaxAttemptsExceededError`, a subclass of
+`RuntimeError`, so `issubclass()` checks keep working. The tasks that already failed keep the old one.
+
+Find code, queries, dashboards, and alerts that compare the name of the exception:
+
+```console
+grep -rnE "exception_class|builtins\.RuntimeError" .
+```
+
+Compare the new name, along with the old one while there are tasks that failed before the upgrade:
+
+```python
+# Before
+DBTaskResult.objects.filter(exception_class_path="builtins.RuntimeError")
+
+# After
+DBTaskResult.objects.filter(
+    exception_class_path__in=[
+        "django_tasks_db_async.exceptions.MaxAttemptsExceededError",
+        "builtins.RuntimeError",  # Remove once no task that failed before the upgrade is left.
+    ],
+)
+```
+
+Upgrade the processes that read `task_result.errors[].exception_class` before the command, or together
+with it: the older version does not have the new exception, and raises `ImportError` when reading it.
+
 ## 0.1.0
 
 ### `--max-tasks` counts the tasks of the whole process

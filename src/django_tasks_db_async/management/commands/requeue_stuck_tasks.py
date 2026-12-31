@@ -3,6 +3,7 @@
 import logging
 from argparse import ArgumentParser, ArgumentTypeError
 from datetime import timedelta
+from traceback import format_exception
 from typing import TYPE_CHECKING, Any
 
 from django.core.management.base import BaseCommand
@@ -18,6 +19,7 @@ from django_tasks_db.management.commands.db_worker import valid_backend_name, va
 from django_tasks_db.models import DBTaskResult
 
 from django_tasks_db_async._compat import override
+from django_tasks_db_async.exceptions import MaxAttemptsExceededError
 
 if TYPE_CHECKING:
     from django_tasks_db.models import DBTaskResultQuerySet
@@ -49,14 +51,15 @@ def _send_task_finished(db_task_result: DBTaskResult[Any, Any]) -> None:
 
 def fail_tasks(tasks: "DBTaskResultQuerySet", max_attempts: int) -> int:
     """Mark the running tasks as failed and send task_finished for each one, returning how many they are."""
+    error = MaxAttemptsExceededError(f"The task was still running after {max_attempts} or more attempts")
     failed = 0
     for db_task_result in tasks:
         failure = {
             "status": TaskResultStatus.FAILED,
             "finished_at": timezone.now(),
             "return_value": None,
-            "exception_class_path": "builtins.RuntimeError",
-            "traceback": f"RuntimeError: The task was still running after {max_attempts} or more attempts\n",
+            "exception_class_path": f"{type(error).__module__}.{type(error).__qualname__}",
+            "traceback": "".join(format_exception(error)),
         }
         # One at a time and only if still running, to only send the signal of the tasks changed here: another
         # process may have finished or requeued the task in the meantime.

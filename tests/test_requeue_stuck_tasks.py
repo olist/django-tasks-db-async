@@ -14,6 +14,7 @@ from django_tasks_db.compat import BaseTaskResult, TaskResultStatus, task_finish
 from django_tasks_db.models import DBTaskResult
 
 from django_tasks_db_async._compat import task
+from django_tasks_db_async.exceptions import MaxAttemptsExceededError
 
 pytestmark = pytest.mark.django_db
 
@@ -140,9 +141,14 @@ class TestCommand:
             failed = DBTaskResult.objects.failed().get(id=tasks[attempts].id)
             assert failed.finished_at is not None
             assert failed.started_at is not None
+            # Stored in the database of the users, so it cannot change.
+            assert failed.exception_class_path == "django_tasks_db_async.exceptions.MaxAttemptsExceededError"
             [error] = failed.task_result.errors
-            assert error.exception_class is RuntimeError
-            assert "2 or more attempts" in error.traceback
+            assert error.exception_class is MaxAttemptsExceededError
+            assert error.traceback == (
+                "django_tasks_db_async.exceptions.MaxAttemptsExceededError: "
+                "The task was still running after 2 or more attempts\n"
+            )
 
     def test_handle_max_attempts_sends_task_finished_only_for_failed_tasks(self) -> None:
         """Test if the receivers of task_finished get the failed task, and not the requeued one."""
@@ -157,7 +163,7 @@ class TestCommand:
         assert task_result.status == TaskResultStatus.FAILED
         assert task_result.finished_at is not None
         [error] = task_result.errors
-        assert error.exception_class is RuntimeError
+        assert error.exception_class is MaxAttemptsExceededError
 
     def test_handle_max_attempts_receiver_error_does_not_stop_the_command(
         self, caplog: pytest.LogCaptureFixture

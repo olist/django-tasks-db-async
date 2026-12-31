@@ -199,6 +199,15 @@ Set `--max-attempts` when you schedule the command. Without it, a task that kill
 running out of memory, is requeued forever, and each time interrupts the other tasks of the worker
 that claims it.
 
+The tasks marked as failed have `django_tasks_db_async.exceptions.MaxAttemptsExceededError` as their
+exception, which tells them apart from the ones that raised an error:
+
+```python
+DBTaskResult.objects.failed().filter(
+    exception_class_path="django_tasks_db_async.exceptions.MaxAttemptsExceededError",
+)
+```
+
 The command sends the `task_finished` signal for each task that it marks as failed, from its own
 process, so the receivers have to be connected there too, as the ones connected in `AppConfig.ready()`
 are. An error in a receiver is logged and does not stop the command. The signal is not sent for a task

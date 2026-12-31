@@ -101,6 +101,9 @@ python manage.py requeue_stuck_tasks --queue-name='*' --min-age-minutes=60 --max
 - `--max-attempts`: mark a stuck task as failed, instead of requeuing it, when workers have already
   claimed it this many times. Unlimited by default, so set it when scheduling the command: a task
   that kills its worker is otherwise requeued forever, interrupting the tasks that run beside it.
+  The tasks marked as failed have `django_tasks_db_async.exceptions.MaxAttemptsExceededError`, a
+  `RuntimeError`, as their exception: use it to find them by `exception_class_path`, or to handle them
+  apart in a receiver, with `task_result.errors[-1].exception_class`.
   `task_finished` is sent for each task marked as failed, unless its function or queue no longer
   exists. The receivers run in the process of the command, and their errors are only logged. If the
   worker of the task is still alive, it overwrites the failure when the task ends and sends the
