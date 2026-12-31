@@ -235,6 +235,28 @@ Each span includes the following attributes:
 
 Failed tasks set the span status to `ERROR` and record the exception as a span event.
 
+### Stuck tasks
+
+`requeue_stuck_tasks` counts the tasks it changes in the `django.tasks.stuck` metric, with the
+`MeterProvider` active in its process. A stuck task most likely means that its worker was killed. The
+counter has the following attributes:
+
+| Attribute | Value |
+|---|---|
+| `django.tasks.task.name` | import path of the task function |
+| `messaging.destination.name` | queue name |
+| `django.tasks.backend` | backend alias |
+| `django.tasks.stuck.outcome` | `requeued` or `failed`, when it ran out of `--max-attempts` |
+
+The command ends quickly, so the SDK must export the metrics when the process exits, as the
+`MeterProvider` of the OpenTelemetry SDK does by default.
+
+> [!IMPORTANT]
+> Each run is a new process, so it exports its own count, starting from zero. With the default
+> cumulative temporality, functions that compare consecutive points, such as `rate()` and `increase()`
+> in PromQL, do not see the tasks. Sum the points instead, or set
+> `OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE=delta` if your backend supports it.
+
 ### Suppressing the telemetry of queue polling
 
 When the database driver is instrumented (e.g. with `opentelemetry-instrumentation-psycopg`), every

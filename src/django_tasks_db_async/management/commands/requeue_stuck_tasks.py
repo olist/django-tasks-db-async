@@ -4,7 +4,7 @@ import logging
 from argparse import ArgumentParser, ArgumentTypeError
 from datetime import timedelta
 from traceback import format_exception
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 from django.core.management.base import BaseCommand
 from django.db import router
@@ -17,6 +17,8 @@ from django_tasks_db.compat import (
 )
 from django_tasks_db.management.commands.db_worker import valid_backend_name, valid_max_tasks
 from django_tasks_db.models import DBTaskResult
+from opentelemetry import metrics
+from opentelemetry.semconv._incubating.attributes.messaging_attributes import MESSAGING_DESTINATION_NAME
 
 from django_tasks_db_async._compat import override
 from django_tasks_db_async.exceptions import MaxAttemptsExceededError
@@ -25,6 +27,13 @@ if TYPE_CHECKING:
     from django_tasks_db.models import DBTaskResultQuerySet
 
 logger = logging.getLogger(__name__)
+meter = metrics.get_meter(__name__)
+
+stuck_tasks = meter.create_counter(
+    "django.tasks.stuck",
+    unit="{task}",
+    description="Number of tasks found running for too long, which were requeued or marked as failed.",
+)
 
 
 def valid_min_age_minutes(val: str) -> int:
@@ -34,6 +43,25 @@ def valid_min_age_minutes(val: str) -> int:
         msg = "Must be zero or greater"
         raise ArgumentTypeError(msg)
     return num
+
+
+def _count_stuck_tasks(
+    count: int,
+    task_path: str,
+    queue_name: str,
+    backend_name: str,
+    outcome: Literal["requeued", "failed"],
+) -> None:
+    """Add the tasks to the metric, which tells them apart by task, queue, backend and what was done with them."""
+    stuck_tasks.add(
+        count,
+        {
+            "django.tasks.task.name": task_path,
+            MESSAGING_DESTINATION_NAME: queue_name,
+            "django.tasks.backend": backend_name,
+            "django.tasks.stuck.outcome": outcome,
+        },
+    )
 
 
 def _send_task_finished(db_task_result: DBTaskResult[Any, Any]) -> None:
@@ -68,8 +96,33 @@ def fail_tasks(tasks: "DBTaskResultQuerySet", max_attempts: int) -> int:
             # The signal needs the values just saved, without another query to read them.
             for field, value in failure.items():
                 setattr(db_task_result, field, value)
+            _count_stuck_tasks(
+                1,
+                db_task_result.task_path,
+                db_task_result.queue_name,
+                db_task_result.backend_name,
+                "failed",
+            )
             _send_task_finished(db_task_result)
     return failed
+
+
+def requeue_tasks(tasks: "DBTaskResultQuerySet") -> int:
+    """Make the running tasks ready to run again, returning how many they are."""
+    requeued = 0
+    # One query for each task function, queue and backend, as the number of updated rows is what tells how many
+    # there were of each, without locking them. order_by() keeps the default ordering out of the DISTINCT.
+    groups = tasks.order_by().values_list("task_path", "queue_name", "backend_name").distinct()
+    for task_path, queue_name, backend_name in groups:
+        updated = (
+            tasks.running()
+            .filter(task_path=task_path, queue_name=queue_name, backend_name=backend_name)
+            .update(status=TaskResultStatus.READY, started_at=None)
+        )
+        if updated:
+            requeued += updated
+            _count_stuck_tasks(updated, task_path, queue_name, backend_name, "requeued")
+    return requeued
 
 
 class Command(BaseCommand):
@@ -149,5 +202,4 @@ class Command(BaseCommand):
         if dry_run:
             self.stdout.write(f"Would requeue {tasks.count()} task(s)")
         else:
-            requeued = tasks.update(status=TaskResultStatus.READY, started_at=None)
-            self.stdout.write(f"Requeued {requeued} task(s)")
+            self.stdout.write(f"Requeued {requeue_tasks(tasks)} task(s)")
