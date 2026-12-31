@@ -1,17 +1,28 @@
 """Django management command that makes tasks stuck in the RUNNING state ready to run again."""
 
+import logging
 from argparse import ArgumentParser, ArgumentTypeError
 from datetime import timedelta
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from django.core.management.base import BaseCommand
 from django.db import router
 from django.utils import timezone
-from django_tasks_db.compat import DEFAULT_TASK_BACKEND_ALIAS, DEFAULT_TASK_QUEUE_NAME, TaskResultStatus
+from django_tasks_db.compat import (
+    DEFAULT_TASK_BACKEND_ALIAS,
+    DEFAULT_TASK_QUEUE_NAME,
+    TaskResultStatus,
+    task_finished,
+)
 from django_tasks_db.management.commands.db_worker import valid_backend_name, valid_max_tasks
 from django_tasks_db.models import DBTaskResult
 
 from django_tasks_db_async._compat import override
+
+if TYPE_CHECKING:
+    from django_tasks_db.models import DBTaskResultQuerySet
+
+logger = logging.getLogger(__name__)
 
 
 def valid_min_age_minutes(val: str) -> int:
@@ -21,6 +32,41 @@ def valid_min_age_minutes(val: str) -> int:
         msg = "Must be zero or greater"
         raise ArgumentTypeError(msg)
     return num
+
+
+def _send_task_finished(db_task_result: DBTaskResult[Any, Any]) -> None:
+    """Send the signal of a task marked as failed, logging what goes wrong so that the other tasks go on."""
+    try:
+        # Django logs the errors of the receivers, but raises when one that fails has no __qualname__.
+        task_finished.send_robust(
+            type(db_task_result.task.get_backend()),
+            task_result=db_task_result.task_result,
+        )
+    except Exception:
+        # The function or the queue of the task may no longer exist.
+        logger.exception("Could not send task_finished task_id=%r", db_task_result.id)
+
+
+def fail_tasks(tasks: "DBTaskResultQuerySet", max_attempts: int) -> int:
+    """Mark the running tasks as failed and send task_finished for each one, returning how many they are."""
+    failed = 0
+    for db_task_result in tasks:
+        failure = {
+            "status": TaskResultStatus.FAILED,
+            "finished_at": timezone.now(),
+            "return_value": None,
+            "exception_class_path": "builtins.RuntimeError",
+            "traceback": f"RuntimeError: The task was still running after {max_attempts} or more attempts\n",
+        }
+        # One at a time and only if still running, to only send the signal of the tasks changed here: another
+        # process may have finished or requeued the task in the meantime.
+        if tasks.running().filter(pk=db_task_result.pk).update(**failure):
+            failed += 1
+            # The signal needs the values just saved, without another query to read them.
+            for field, value in failure.items():
+                setattr(db_task_result, field, value)
+            _send_task_finished(db_task_result)
+    return failed
 
 
 class Command(BaseCommand):
@@ -95,14 +141,7 @@ class Command(BaseCommand):
             if dry_run:
                 self.stdout.write(f"Would mark {exhausted.count()} task(s) as failed")
             else:
-                failed = exhausted.update(
-                    status=TaskResultStatus.FAILED,
-                    finished_at=timezone.now(),
-                    return_value=None,
-                    exception_class_path="builtins.RuntimeError",
-                    traceback=f"RuntimeError: The task was still running after {max_attempts} or more attempts\n",
-                )
-                self.stdout.write(f"Marked {failed} task(s) as failed")
+                self.stdout.write(f"Marked {fail_tasks(exhausted, max_attempts)} task(s) as failed")
 
         if dry_run:
             self.stdout.write(f"Would requeue {tasks.count()} task(s)")

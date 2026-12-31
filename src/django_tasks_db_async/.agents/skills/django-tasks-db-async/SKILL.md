@@ -101,7 +101,10 @@ python manage.py requeue_stuck_tasks --queue-name='*' --min-age-minutes=60 --max
 - `--max-attempts`: mark a stuck task as failed, instead of requeuing it, when workers have already
   claimed it this many times. Unlimited by default, so set it when scheduling the command: a task
   that kills its worker is otherwise requeued forever, interrupting the tasks that run beside it.
-  `task_finished` is not sent for the tasks marked as failed.
+  `task_finished` is sent for each task marked as failed, unless its function or queue no longer
+  exists. The receivers run in the process of the command, and their errors are only logged. If the
+  worker of the task is still alive, it overwrites the failure when the task ends and sends the
+  signal again, so receivers must tolerate a second one for the same task.
 - `--dry-run`: only show how many tasks would be requeued or marked as failed.
 
 Make tasks idempotent before using it, as the killed worker may have executed part of them.

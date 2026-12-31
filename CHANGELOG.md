@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- `requeue_stuck_tasks` sends the `task_finished` signal for each task that `--max-attempts` marks
+  as failed, so the code that reacts to failed tasks also learns about them.
+
 ## [0.1.0] - 2026-12-30
 
 ### Added

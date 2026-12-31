@@ -197,8 +197,17 @@ python manage.py requeue_stuck_tasks --queue-name='*' --min-age-minutes=60 --max
 
 Set `--max-attempts` when you schedule the command. Without it, a task that kills its worker, e.g. by
 running out of memory, is requeued forever, and each time interrupts the other tasks of the worker
-that claims it. The command does not send the `task_finished` signal for the tasks that it marks as
-failed.
+that claims it.
+
+The command sends the `task_finished` signal for each task that it marks as failed, from its own
+process, so the receivers have to be connected there too, as the ones connected in `AppConfig.ready()`
+are. An error in a receiver is logged and does not stop the command. The signal is not sent for a task
+whose function or queue no longer exists.
+
+If the worker of a task marked as failed is still alive, it records the result of the task when it
+ends, over the failure, and sends `task_finished` again, possibly with another status. Keep
+`--min-age-minutes` higher than the duration of your longest task to avoid it, and make the receivers
+tolerate a second signal for the same task.
 
 ## OpenTelemetry
 

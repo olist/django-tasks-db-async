@@ -1,5 +1,7 @@
-from collections.abc import Generator
+from collections.abc import Callable, Generator
+from contextlib import contextmanager
 from datetime import timedelta
+from functools import partial
 from io import StringIO
 from typing import Any
 
@@ -7,7 +9,8 @@ import pytest
 from django.core.management import CommandError, call_command
 from django.test import override_settings
 from django.utils import timezone
-from django_tasks_db.compat import TaskResultStatus
+from django_tasks_db.backend import DatabaseBackend
+from django_tasks_db.compat import BaseTaskResult, TaskResultStatus, task_finished
 from django_tasks_db.models import DBTaskResult
 
 from django_tasks_db_async._compat import task
@@ -43,6 +46,20 @@ def _requeue(*args: str) -> str:
     stdout = StringIO()
     call_command("requeue_stuck_tasks", *args, stdout=stdout)
     return stdout.getvalue().strip()
+
+
+@contextmanager
+def _on_task_finished(callback: Callable[[type, BaseTaskResult[Any, Any]], None]) -> Generator[None, Any]:
+    """Call the callback with the sender and the result of each task_finished signal."""
+
+    def receiver(sender: type, task_result: BaseTaskResult[Any, Any], **_kwargs: object) -> None:
+        callback(sender, task_result)
+
+    task_finished.connect(receiver)
+    try:
+        yield
+    finally:
+        task_finished.disconnect(receiver)
 
 
 class TestCommand:
@@ -126,6 +143,83 @@ class TestCommand:
             [error] = failed.task_result.errors
             assert error.exception_class is RuntimeError
             assert "2 or more attempts" in error.traceback
+
+    def test_handle_max_attempts_sends_task_finished_only_for_failed_tasks(self) -> None:
+        """Test if the receivers of task_finished get the failed task, and not the requeued one."""
+        _create_task(attempts=1)
+        exhausted = _create_task(attempts=2)
+        finished: list[tuple[type, BaseTaskResult[Any, Any]]] = []
+        with _on_task_finished(lambda sender, task_result: finished.append((sender, task_result))):
+            _requeue("--max-attempts=2")
+        [(sender, task_result)] = finished
+        assert sender is DatabaseBackend
+        assert task_result.id == str(exhausted.id)
+        assert task_result.status == TaskResultStatus.FAILED
+        assert task_result.finished_at is not None
+        [error] = task_result.errors
+        assert error.exception_class is RuntimeError
+
+    def test_handle_max_attempts_receiver_error_does_not_stop_the_command(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """Test if an error in a receiver is logged, and the other tasks still fail or are requeued."""
+
+        def fail(_sender: type, _task_result: BaseTaskResult[Any, Any]) -> None:
+            msg = "broken receiver"
+            raise ValueError(msg)
+
+        for attempts in (1, 2, 2):
+            _create_task(attempts=attempts)
+        with _on_task_finished(fail):
+            assert _requeue("--max-attempts=2") == "Marked 2 task(s) as failed\nRequeued 1 task(s)"
+        assert caplog.text.count("ValueError: broken receiver") == 2  # noqa: PLR2004
+
+    def test_handle_max_attempts_receiver_without_name_does_not_stop_the_command(self) -> None:
+        """Test if the command goes on after an error in a receiver without __qualname__, which Django fails to log."""
+
+        def fail(message: str, **_kwargs: object) -> None:
+            raise ValueError(message)
+
+        receiver = partial(fail, "broken receiver")
+        for attempts in (1, 2, 2):
+            _create_task(attempts=attempts)
+        task_finished.connect(receiver)
+        try:
+            assert _requeue("--max-attempts=2") == "Marked 2 task(s) as failed\nRequeued 1 task(s)"
+        finally:
+            task_finished.disconnect(receiver)
+
+    @pytest.mark.parametrize("changes", [{"task_path": "tests.missing.task"}, {"queue_name": "removed"}])
+    def test_handle_max_attempts_fails_task_that_no_longer_resolves(
+        self, changes: dict[str, str], caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """Test if a task whose function or queue no longer exists fails without the signal nor stopping the others."""
+        broken = _create_task(attempts=2)
+        DBTaskResult.objects.filter(id=broken.id).update(**changes)
+        others = [_create_task(attempts=2), _create_task(attempts=1)]
+        finished: list[str] = []
+        with _on_task_finished(lambda _sender, task_result: finished.append(task_result.id)):
+            assert _requeue("--queue-name=*", "--max-attempts=2") == ("Marked 2 task(s) as failed\nRequeued 1 task(s)")
+        assert finished == [str(others[0].id)]
+        broken.refresh_from_db()
+        assert broken.status == TaskResultStatus.FAILED
+        assert f"Could not send task_finished task_id={broken.id!r}" in caplog.text
+
+    def test_handle_max_attempts_skips_task_that_finishes_meanwhile(self) -> None:
+        """Test if a task that finishes while the command runs keeps its result and gets no other signal."""
+        tasks = {str(db_task_result.id): db_task_result for db_task_result in (_create_task(), _create_task())}
+        finished: list[str] = []
+
+        def finish_the_other(_sender: type, task_result: BaseTaskResult[Any, Any]) -> None:
+            finished.append(task_result.id)
+            [other] = [db_task_result for task_id, db_task_result in tasks.items() if task_id != task_result.id]
+            other.set_successful("ok")
+
+        with _on_task_finished(finish_the_other):
+            assert _requeue("--max-attempts=1") == "Marked 1 task(s) as failed\nRequeued 0 task(s)"
+        assert len(finished) == 1
+        assert DBTaskResult.objects.failed().count() == 1
+        assert DBTaskResult.objects.successful().get().return_value == "ok"
 
     def test_handle_max_attempts_ignores_tasks_that_are_not_stuck(self) -> None:
         """Test if a task that started recently or finished is left alone, however many attempts it had."""
